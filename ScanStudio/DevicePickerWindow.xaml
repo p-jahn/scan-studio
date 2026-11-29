@@ -1,0 +1,45 @@
+<Window x:Class="ScanStudio.DevicePickerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:ScanStudio"
+        Title="{local:Text ChooseDevice}" Width="620" Height="540" MinWidth="520" MinHeight="500"
+        Icon="Assets/ScanStudio.ico" WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource ApplicationBackgroundBrush}"
+        Loaded="Window_Loaded" Closing="Window_Closing">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" />
+            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <TextBlock Text="{local:Text YourDevice}" FontSize="22" FontWeight="SemiBold" />
+        <TextBlock x:Name="SearchStatusText" Grid.Row="1" Text="{local:Text Searching}"
+                   Style="{StaticResource SecondaryText}" Margin="0,10,0,16" />
+        <ListBox x:Name="DeviceList" Grid.Row="2" SelectionChanged="DeviceList_SelectionChanged"
+                 AutomationProperties.Name="{local:Text FoundDevices}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <StackPanel Margin="8">
+                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding Address}" Style="{StaticResource SecondaryText}" Margin="0,4,0,0" />
+                    </StackPanel>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+        <Expander x:Name="ManualExpander" Grid.Row="3" Header="{local:Text AdvancedAddress}" Margin="0,16,0,0" HorizontalContentAlignment="Stretch">
+            <Grid Margin="0,10,0,0">
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                <TextBlock x:Name="ManualHintText" Text="{local:Text ManualAddressHint}"
+                           Style="{StaticResource SecondaryText}" />
+                <DockPanel Grid.Row="1" Margin="0,8,0,0">
+                    <Button x:Name="ManualButton" Content="{local:Text Apply}" Click="Manual_Click" DockPanel.Dock="Right" Margin="8,0,0,0" />
+                    <TextBox x:Name="ManualAddressBox" Padding="8,5" AutomationProperties.Name="{local:Text ManualAddress}" />
+                </DockPanel>
+            </Grid>
+        </Expander>
+        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+            <Button x:Name="SearchButton" Content="{local:Text SearchAgain}" Click="Search_Click" />
+            <Button Content="{local:Text Cancel}" IsCancel="True" Margin="8,0,0,0" />
+            <Button x:Name="UseButton" Content="{local:Text UseDevice}" Click="Use_Click" IsEnabled="False" Margin="8,0,0,0" />
+        </StackPanel>
+    </Grid>
+</Window>

@@ -1,0 +1,183 @@
+<Window x:Class="ScanStudio.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:ScanStudio"
+        Title="Scan Studio" Width="1160" Height="800" MinWidth="940" MinHeight="700"
+        Icon="Assets/ScanStudio.ico"
+        WindowStartupLocation="CenterScreen" Background="{DynamicResource ApplicationBackgroundBrush}"
+        Loaded="Window_Loaded" Closing="Window_Closing">
+    <Grid Margin="24,18,24,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <Grid Margin="0,0,0,18">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="Scan Studio" FontSize="24" FontWeight="SemiBold" />
+                <TextBlock x:Name="DeviceText" Text="{local:Text NoDevice}" Style="{StaticResource SecondaryText}" Margin="0,3,12,0" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock x:Name="ConnectionStatusText" Text="{local:Text NotConnected}" VerticalAlignment="Center"
+                           Margin="0,0,16,0" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
+                <Button x:Name="ChooseDeviceButton" Content="{local:Text ChooseDevice}" Click="ChooseDevice_Click" />
+            </StackPanel>
+        </Grid>
+        <TabControl Grid.Row="1" x:Name="MainTabs">
+            <TabItem Header="{local:Text ScanTab}" x:Name="ScanTab">
+                <Grid Margin="0,14,0,0">
+                    <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="195" /><ColumnDefinition Width="*" /><ColumnDefinition Width="200" /></Grid.ColumnDefinitions>
+                    <Border BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="0,0,1,0" Padding="0,8,16,0">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel>
+                        <StackPanel x:Name="SettingsPanel">
+                            <TextBlock Text="{local:Text ScanSettings}" FontWeight="SemiBold" Margin="0,0,0,20" />
+                            <TextBlock Text="{local:Text ResolutionDpi}" Style="{StaticResource SecondaryText}" />
+                            <ComboBox x:Name="DpiBox" Margin="0,6,0,16" AutomationProperties.Name="{local:Text Resolution}" />
+                            <TextBlock Text="{local:Text ColorMode}" Style="{StaticResource SecondaryText}" />
+                            <ComboBox x:Name="ColorBox" Margin="0,6,0,16" DisplayMemberPath="Label" SelectedValuePath="Value" AutomationProperties.Name="{local:Text ColorMode}" />
+                            <TextBlock Text="{local:Text ScanArea}" Style="{StaticResource SecondaryText}" />
+                            <ComboBox x:Name="AreaBox" SelectedIndex="0" Margin="0,6,0,20" AutomationProperties.Name="{local:Text ScanArea}">
+                                <ComboBoxItem Content="A4" /><ComboBoxItem Content="{local:Text EntireGlass}" />
+                            </ComboBox>
+                            <Button x:Name="PreviewButton" Content="{local:Text Preview}" Click="Preview_Click" HorizontalContentAlignment="Center" Margin="0,0,0,8" />
+                            <Button x:Name="ScanButton" Content="{local:Text ScanPage}" Click="Scan_Click" HorizontalContentAlignment="Center" FontWeight="SemiBold" />
+                            <TextBlock x:Name="PreviewHint" Text="{local:Text PreviewHintDefault}" Style="{StaticResource SecondaryText}" Margin="0,12,0,0" />
+                            <TextBlock Text="{local:Text PlatenHint}" Style="{StaticResource SecondaryText}" Margin="0,18,0,0" />
+                        </StackPanel>
+                        </StackPanel>
+                        </ScrollViewer>
+                    </Border>
+                    <Grid Grid.Column="1" Margin="16,0">
+                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                        <DockPanel Margin="0,0,0,10">
+                            <Button x:Name="RotateButton" Content="{local:Text Rotate}" Click="Rotate_Click" DockPanel.Dock="Right" />
+                            <TextBlock x:Name="PreviewTitle" Text="{local:Text NoPage}" VerticalAlignment="Center" FontWeight="SemiBold" />
+                        </DockPanel>
+                        <Border Grid.Row="1" Background="{DynamicResource LayerFillColorDefaultBrush}" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="16" ClipToBounds="True">
+                            <Grid>
+                                <TextBlock x:Name="EmptyText" Text="{local:Text EmptyDocument}" TextAlignment="Center" VerticalAlignment="Center" HorizontalAlignment="Center" Style="{StaticResource SecondaryText}" />
+                                <Viewbox x:Name="PreviewViewbox" Stretch="Uniform">
+                                    <Grid x:Name="PreviewSurface" Width="1" Height="1">
+                                        <Image x:Name="PreviewImage" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="{local:Text ScanPreview}" />
+                                        <Canvas x:Name="OcrBoxes" />
+                                    </Grid>
+                                </Viewbox>
+                            </Grid>
+                        </Border>
+                        <TextBlock x:Name="ImageInfo" Grid.Row="2" Style="{StaticResource SecondaryText}" Margin="0,8,0,4" />
+                        <StackPanel Grid.Row="3" Margin="0,10,0,0">
+                            <DockPanel Margin="0,0,0,8">
+                                <Button x:Name="ResetCorrectionsButton" Content="{local:Text Reset}" Click="ResetCorrections_Click" DockPanel.Dock="Right" />
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="{local:Text ImageCorrection}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{local:Text OriginalKept}" Style="{StaticResource SecondaryText}" />
+                                </StackPanel>
+                            </DockPanel>
+                            <Grid x:Name="CorrectionsPanel">
+                                <Grid.Resources>
+                                    <Style TargetType="Slider">
+                                        <Style.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.3" /></Trigger></Style.Triggers>
+                                    </Style>
+                                </Grid.Resources>
+                                <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,12,0">
+                                    <TextBlock x:Name="BrightnessLabel" Text="{local:Text Brightness}" Style="{StaticResource SecondaryText}" />
+                                    <Slider x:Name="BrightnessSlider" Minimum="-100" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="Correction_ValueChanged" AutomationProperties.Name="{local:Text Brightness}" Margin="0,6,0,0" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Margin="0,0,12,0">
+                                    <TextBlock x:Name="ContrastLabel" Text="{local:Text Contrast}" Style="{StaticResource SecondaryText}" />
+                                    <Slider x:Name="ContrastSlider" Minimum="-100" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="Correction_ValueChanged" AutomationProperties.Name="{local:Text Contrast}" Margin="0,6,0,0" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock x:Name="SaturationLabel" Text="{local:Text Saturation}" Style="{StaticResource SecondaryText}" />
+                                    <Slider x:Name="SaturationSlider" Minimum="-100" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="Correction_ValueChanged" AutomationProperties.Name="{local:Text Saturation}" Margin="0,6,0,0" />
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+                    <Border Grid.Column="2" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1,0,0,0" Padding="14,8,0,0">
+                        <DockPanel>
+                            <StackPanel x:Name="OcrPanel" DockPanel.Dock="Top" Margin="0,0,0,14">
+                                <CheckBox x:Name="OcrEnabled" IsChecked="True" Checked="OcrEnabled_Changed" Unchecked="OcrEnabled_Changed" Margin="0,0,0,10">
+                                    <TextBlock Text="{local:Text OcrEnabled}" TextWrapping="Wrap" />
+                                </CheckBox>
+                                <TextBlock Text="{local:Text OcrEngineLabel}" Style="{StaticResource SecondaryText}" />
+                                <ComboBox x:Name="OcrEngineBox" SelectedIndex="0" SelectionChanged="OcrOptions_Changed" Margin="0,5,0,10" AutomationProperties.Name="{local:Text OcrEngineLabel}" ToolTip="{local:Text OcrHoverHint}">
+                                    <ComboBoxItem Content="Windows OCR" /><ComboBoxItem Content="PaddleOCR" />
+                                </ComboBox>
+                                <TextBlock Text="{local:Text OcrLanguageLabel}" Style="{StaticResource SecondaryText}" />
+                                <ComboBox x:Name="OcrLanguageBox" SelectedIndex="0" SelectionChanged="OcrOptions_Changed" Margin="0,5,0,10" AutomationProperties.Name="{local:Text OcrLanguageLabel}">
+                                    <ComboBoxItem Content="{local:Text OcrGerman}" /><ComboBoxItem Content="{local:Text OcrEnglish}" />
+                                </ComboBox>
+                                <TextBlock x:Name="OcrStatusText" Style="{StaticResource SecondaryText}" AutomationProperties.LiveSetting="Polite" />
+                            </StackPanel>
+                            <TextBlock x:Name="PageCountText" Text="{local:Text PdfPagesEmpty}" FontWeight="SemiBold" DockPanel.Dock="Top" Margin="0,0,0,14" />
+                            <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                                <Grid Margin="0,0,0,8"><Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <Button x:Name="MoveUpButton" Content="↑" ToolTip="{local:Text MoveUp}" AutomationProperties.Name="{local:Text MoveUp}" Click="MoveUp_Click" Margin="0,0,4,0" />
+                                    <Button x:Name="MoveDownButton" Grid.Column="1" Content="↓" ToolTip="{local:Text MoveDown}" AutomationProperties.Name="{local:Text MoveDown}" Click="MoveDown_Click" Margin="0,0,4,0" />
+                                    <Button x:Name="DeleteButton" Grid.Column="2" Content="{local:Text Delete}" Click="Delete_Click" />
+                                </Grid>
+                                <Button x:Name="ClearButton" Content="{local:Text NewDocument}" Click="Clear_Click" />
+                            </StackPanel>
+                            <ListBox x:Name="PageList" SelectionChanged="PageList_SelectionChanged" BorderThickness="0" Background="Transparent" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,6"><Grid.ColumnDefinitions><ColumnDefinition Width="42" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                            <Border Background="White" Width="32" Height="44" Padding="2" VerticalAlignment="Center">
+                                                <Image Source="{Binding DisplayPreview}" Stretch="Uniform"><Image.LayoutTransform><RotateTransform Angle="{Binding Rotation}" /></Image.LayoutTransform></Image>
+                                            </Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                <TextBlock Text="{Binding Label}" />
+                                                <TextBlock Text="{Binding Detail}" Style="{StaticResource SecondaryText}" FontSize="11" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </DockPanel>
+                    </Border>
+                    <Border Grid.Row="1" Grid.ColumnSpan="3" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,14,0,0">
+                        <DockPanel>
+                            <Button x:Name="SaveButton" Content="{local:Text SavePdf}" Click="Save_Click" DockPanel.Dock="Right" Padding="20,8" FontWeight="SemiBold" />
+                            <StackPanel><TextBlock Text="{local:Text PdfSummary}" /><TextBlock x:Name="PdfHintText" Text="{local:Text PdfOrderHint}" Style="{StaticResource SecondaryText}" Margin="0,3,0,0" /></StackPanel>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+            <TabItem Header="{local:Text Diagnostics}" x:Name="DiagnosticsTab">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="0,20,0,0" MaxWidth="780" HorizontalAlignment="Left">
+                        <TextBlock Text="{local:Text DeviceConnection}" FontSize="20" Margin="0,0,0,16" />
+                        <TextBlock Text="{local:Text Connection}" Style="{StaticResource SecondaryText}" />
+                        <TextBlock x:Name="ConnectionDetailsText" Text="{local:Text NoDevice}" Margin="0,4,0,16" TextWrapping="Wrap" />
+                        <TextBlock Text="{local:Text DeviceAddress}" Style="{StaticResource SecondaryText}" />
+                        <TextBlock x:Name="DeviceAddressText" Margin="0,4,0,16" TextWrapping="Wrap" />
+                        <TextBlock Text="{local:Text Printer}" Style="{StaticResource SecondaryText}" />
+                        <TextBlock x:Name="PrinterStatusText" Text="{local:Text NotQueried}" Margin="0,4,0,16" />
+                        <TextBlock Text="{local:Text Scanner}" Style="{StaticResource SecondaryText}" />
+                        <TextBlock x:Name="ScannerStatusText" Text="{local:Text NotQueried}" Margin="0,4,0,16" />
+                        <TextBlock Text="{local:Text InkLevels}" Style="{StaticResource SecondaryText}" />
+                        <TextBlock x:Name="InkText" Text="{local:Text NotQueried}" Margin="0,4,0,16" />
+                        <TextBlock Text="{local:Text Calibration}" Style="{StaticResource SecondaryText}" />
+                        <TextBlock x:Name="CalibrationText" Text="{local:Text NotQueried}" Margin="0,4,0,16" TextWrapping="Wrap" />
+                        <TextBlock Text="{local:Text Capabilities}" Style="{StaticResource SecondaryText}" />
+                        <TextBlock x:Name="CapabilitiesText" Text="{local:Text NotQueried}" Margin="0,4,0,20" TextWrapping="Wrap" />
+                        <Button x:Name="RefreshButton" Content="{local:Text RefreshStatus}" Click="Refresh_Click" HorizontalAlignment="Left" />
+                        <TextBlock Text="{local:Text ReadOnlyDiagnostics}" Style="{StaticResource SecondaryText}" Margin="0,20,0,0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+        <Grid Grid.Row="2" Margin="0,16,0,0">
+            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <TextBlock x:Name="StatusText" Text="{local:Text StartHint}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0" AutomationProperties.LiveSetting="Polite" />
+            <Button x:Name="CancelButton" Grid.Column="1" Content="{local:Text Cancel}" Click="Cancel_Click" Visibility="Collapsed" />
+            <ProgressBar x:Name="BusyProgress" Grid.Row="1" Grid.ColumnSpan="2" Height="3" Margin="0,8,0,0" IsIndeterminate="True" Visibility="Collapsed" />
+        </Grid>
+    </Grid>
+</Window>

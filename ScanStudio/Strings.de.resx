@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <data name="NoDevice" xml:space="preserve"><value>Noch kein Gerät ausgewählt</value></data>
+  <data name="NotConnected" xml:space="preserve"><value>Nicht verbunden</value></data>
+  <data name="ChooseDevice" xml:space="preserve"><value>Gerät suchen / wechseln</value></data>
+  <data name="ScanTab" xml:space="preserve"><value>Scannen</value></data>
+  <data name="ScanSettings" xml:space="preserve"><value>Scan-Einstellungen</value></data>
+  <data name="ResolutionDpi" xml:space="preserve"><value>Auflösung (DPI)</value></data>
+  <data name="Resolution" xml:space="preserve"><value>Auflösung</value></data>
+  <data name="ColorMode" xml:space="preserve"><value>Farbmodus</value></data>
+  <data name="ScanArea" xml:space="preserve"><value>Scanbereich</value></data>
+  <data name="EntireGlass" xml:space="preserve"><value>Gesamtes Glas</value></data>
+  <data name="Preview" xml:space="preserve"><value>Vorschau</value></data>
+  <data name="ScanPage" xml:space="preserve"><value>+ Seite scannen</value></data>
+  <data name="PreviewHintDefault" xml:space="preserve"><value>Vorschau mit niedriger Auflösung, ohne Übernahme ins PDF.</value></data>
+  <data name="PlatenHint" xml:space="preserve"><value>Quelle: Flachbett
+Nach jeder Seite das Blatt wechseln.</value></data>
+  <data name="Rotate" xml:space="preserve"><value>↻ Drehen</value></data>
+  <data name="NoPage" xml:space="preserve"><value>Noch keine Seite</value></data>
+  <data name="EmptyDocument" xml:space="preserve"><value>Dein Dokument beginnt hier.
+
+Blatt auflegen und „Seite scannen“ wählen.</value></data>
+  <data name="ScanPreview" xml:space="preserve"><value>Scanvorschau</value></data>
+  <data name="Reset" xml:space="preserve"><value>Zurücksetzen</value></data>
+  <data name="ImageCorrection" xml:space="preserve"><value>Bildkorrektur · ausgewählte Seite</value></data>
+  <data name="OriginalKept" xml:space="preserve"><value>Original bleibt erhalten · wirkt auch im PDF</value></data>
+  <data name="Brightness" xml:space="preserve"><value>Helligkeit</value></data>
+  <data name="Contrast" xml:space="preserve"><value>Kontrast</value></data>
+  <data name="Saturation" xml:space="preserve"><value>Farbstärke</value></data>
+  <data name="CorrectionValue" xml:space="preserve"><value>{0} · {1:+0;-0;0}</value></data>
+  <data name="PdfPagesEmpty" xml:space="preserve"><value>PDF-Seiten · 0</value></data>
+  <data name="PdfPages" xml:space="preserve"><value>PDF-Seiten · {0}</value></data>
+  <data name="MoveUp" xml:space="preserve"><value>Seite nach vorne</value></data>
+  <data name="MoveDown" xml:space="preserve"><value>Seite nach hinten</value></data>
+  <data name="Delete" xml:space="preserve"><value>Löschen</value></data>
+  <data name="NewDocument" xml:space="preserve"><value>Neues Dokument</value></data>
+  <data name="SavePdf" xml:space="preserve"><value>PDF speichern …</value></data>
+  <data name="PdfSummary" xml:space="preserve"><value>Ein PDF aus allen gesammelten Seiten</value></data>
+  <data name="PdfOrderHint" xml:space="preserve"><value>In der angezeigten Reihenfolge · ohne OCR</value></data>
+  <data name="Diagnostics" xml:space="preserve"><value>Diagnose</value></data>
+  <data name="DeviceConnection" xml:space="preserve"><value>Gerät &amp; Verbindung</value></data>
+  <data name="Connection" xml:space="preserve"><value>Verbindung</value></data>
+  <data name="DeviceAddress" xml:space="preserve"><value>Geräteadresse</value></data>
+  <data name="Printer" xml:space="preserve"><value>Drucker</value></data>
+  <data name="NotQueried" xml:space="preserve"><value>Noch nicht abgefragt</value></data>
+  <data name="Scanner" xml:space="preserve"><value>Scanner</value></data>
+  <data name="InkLevels" xml:space="preserve"><value>Tintenstände (Schätzung des Druckers)</value></data>
+  <data name="Calibration" xml:space="preserve"><value>Kalibrierung</value></data>
+  <data name="Capabilities" xml:space="preserve"><value>Erkannte Scan-Funktionen</value></data>
+  <data name="RefreshStatus" xml:space="preserve"><value>Status aktualisieren</value></data>
+  <data name="ReadOnlyDiagnostics" xml:space="preserve"><value>Nur lesende Diagnose. Diese Version löst keine Reinigungen, Testausdrucke oder Geräteeinstellungen aus. Statuswerte sind eine Momentaufnahme der letzten Abfrage.</value></data>
+  <data name="StartHint" xml:space="preserve"><value>Blatt auflegen und Vorschau oder Scan starten. Gerät und Verbindung werden oben angezeigt.</value></data>
+  <data name="Cancel" xml:space="preserve"><value>Abbrechen</value></data>
+  <data name="YourDevice" xml:space="preserve"><value>Dein Multifunktionsgerät</value></data>
+  <data name="Searching" xml:space="preserve"><value>Suche im lokalen Netzwerk …</value></data>
+  <data name="FoundDevices" xml:space="preserve"><value>Gefundene Geräte</value></data>
+  <data name="AdvancedAddress" xml:space="preserve"><value>Erweitert · Adresse manuell eingeben</value></data>
+  <data name="ManualAddressHint" xml:space="preserve"><value>Nur die lokale Geräteadresse, zum Beispiel http://192.168.1.20. Das Gerät darf noch ausgeschaltet sein.</value></data>
+  <data name="Apply" xml:space="preserve"><value>Übernehmen</value></data>
+  <data name="ManualAddress" xml:space="preserve"><value>Manuelle Druckeradresse</value></data>
+  <data name="SearchAgain" xml:space="preserve"><value>Erneut suchen</value></data>
+  <data name="UseDevice" xml:space="preserve"><value>Gerät verwenden</value></data>
+  <data name="NoDevicesFound" xml:space="preserve"><value>Kein unterstütztes Gerät gefunden. Einschalten und erneut suchen oder eine Adresse unter „Erweitert“ eingeben.</value></data>
+  <data name="DevicesFound" xml:space="preserve"><value>{0} Gerät(e) gefunden. Bitte auswählen.</value></data>
+  <data name="SearchTimeout" xml:space="preserve"><value>Die Suche hat zu lange gedauert. Erneut suchen oder eine Adresse unter „Erweitert“ eingeben.</value></data>
+  <data name="SearchFailed" xml:space="preserve"><value>Suche nicht möglich: {0} Manuelle Eingabe unter „Erweitert“ ist weiterhin möglich.</value></data>
+  <data name="NetworkPrinter" xml:space="preserve"><value>Netzwerkdrucker</value></data>
+  <data name="InvalidAddress" xml:space="preserve"><value>Bitte eine gültige lokale Geräteadresse eingeben.</value></data>
+  <data name="CheckingAvailability" xml:space="preserve"><value>Verfügbarkeit wird geprüft …</value></data>
+  <data name="WrongDevice" xml:space="preserve"><value>Unter dieser Adresse antwortet nicht das gemerkte Gerät. Ein Wechsel ist nur über „Gerät suchen / wechseln“ möglich.</value></data>
+  <data name="Connected" xml:space="preserve"><value>Verbunden</value></data>
+  <data name="DeviceReachable" xml:space="preserve"><value>Das ausgewählte Gerät ist erreichbar.</value></data>
+  <data name="Color" xml:space="preserve"><value>Farbe</value></data>
+  <data name="Grayscale" xml:space="preserve"><value>Graustufen</value></data>
+  <data name="CapabilitySummary" xml:space="preserve"><value>{0} DPI · {1} · Flachbett · JPEG</value></data>
+  <data name="PreviewHint" xml:space="preserve"><value>Vorschau mit {0} DPI, ohne Übernahme ins PDF.</value></data>
+  <data name="DeviceNotResponding" xml:space="preserve"><value>Das Gerät antwortet derzeit nicht.</value></data>
+  <data name="SaveDeviceFailed" xml:space="preserve"><value>Die Geräteauswahl konnte nicht gespeichert werden. Beim nächsten Start ist eine erneute Auswahl nötig.</value></data>
+  <data name="Offline" xml:space="preserve"><value>Offline / nicht erreichbar</value></data>
+  <data name="OfflineDetails" xml:space="preserve"><value>{0}
+Dieses Gerät wird alle 3 Sekunden im Hintergrund geprüft. Keine automatische Gerätesuche.</value></data>
+  <data name="OfflineNoData" xml:space="preserve"><value>Offline · keine aktuellen Daten</value></data>
+  <data name="ScanningPreview" xml:space="preserve"><value>Vorschau wird gescannt …</value></data>
+  <data name="ScanningPage" xml:space="preserve"><value>Seite wird mit {0} DPI gescannt …</value></data>
+  <data name="PreviewFinished" xml:space="preserve"><value>Vorschau fertig (nicht im PDF)</value></data>
+  <data name="PageAdded" xml:space="preserve"><value>Seite {0} hinzugefügt</value></data>
+  <data name="ScanFinished" xml:space="preserve"><value>{0}: {1:F1} s · {2} × {3} Pixel.</value></data>
+  <data name="QueryingStatus" xml:space="preserve"><value>Gerätestatus wird abgefragt …</value></data>
+  <data name="StatusUpdated" xml:space="preserve"><value>Status aktualisiert um {0:T}.</value></data>
+  <data name="Ready" xml:space="preserve"><value>Bereit</value></data>
+  <data name="Idle" xml:space="preserve"><value>Frei</value></data>
+  <data name="Busy" xml:space="preserve"><value>Beschäftigt</value></data>
+  <data name="CalibrationRequired" xml:space="preserve"><value>Kalibrierung laut Gerät erforderlich. Dies allein bestätigt keinen Defekt.</value></data>
+  <data name="CalibrationNotRequired" xml:space="preserve"><value>Keine Kalibrierung erforderlich</value></data>
+  <data name="PreviewNotInPdf" xml:space="preserve"><value>Vorschau · nicht im PDF</value></data>
+  <data name="PageOf" xml:space="preserve"><value>Seite {0} von {1}</value></data>
+  <data name="ImageInfo" xml:space="preserve"><value>{0} DPI · {1} · {2} × {3} Pixel</value></data>
+  <data name="ImagePreviewFailed" xml:space="preserve"><value>Bildvorschau fehlgeschlagen: {0}</value></data>
+  <data name="PageRemoved" xml:space="preserve"><value>Seite entfernt.</value></data>
+  <data name="NewDocumentHint" xml:space="preserve"><value>Neues Dokument. Blatt auflegen und scannen.</value></data>
+  <data name="SavePdfTitle" xml:space="preserve"><value>Mehrseitiges PDF speichern</value></data>
+  <data name="PdfFilter" xml:space="preserve"><value>PDF-Dokument (*.pdf)|*.pdf</value></data>
+  <data name="SavingPdf" xml:space="preserve"><value>PDF wird gespeichert …</value></data>
+  <data name="PdfSaved" xml:space="preserve"><value>{0} Seite(n) gespeichert: {1}</value></data>
+  <data name="Canceled" xml:space="preserve"><value>Vorgang abgebrochen. Bereits gescannte Seiten bleiben erhalten.</value></data>
+  <data name="OperationTimeout" xml:space="preserve"><value>Zeitüberschreitung. Bitte Verbindung und Gerätestatus prüfen.</value></data>
+  <data name="PrinterOperationFailed" xml:space="preserve"><value>Drucker nicht erreichbar oder Auftrag fehlgeschlagen: {0}</value></data>
+  <data name="OperationFailed" xml:space="preserve"><value>Vorgang fehlgeschlagen: {0}</value></data>
+  <data name="ConfirmDiscard" xml:space="preserve"><value>Das Dokument enthält ungespeicherte Änderungen. Wirklich verwerfen?</value></data>
+  <data name="FinishOperationFirst" xml:space="preserve"><value>Bitte den laufenden Vorgang zuerst abschließen oder abbrechen.</value></data>
+  <data name="PageLabel" xml:space="preserve"><value>Seite {0}</value></data>
+  <data name="Corrected" xml:space="preserve"><value>korrigiert</value></data>
+  <data name="EmptyPdf" xml:space="preserve"><value>Das Dokument enthält noch keine Seiten.</value></data>
+  <data name="AddressOnly" xml:space="preserve"><value>Bitte nur die Druckeradresse angeben, z. B. http://192.168.1.20.</value></data>
+  <data name="UnsupportedPlaten" xml:space="preserve"><value>Der Scanner meldet kein unterstütztes Flachbett.</value></data>
+  <data name="UnsupportedJpeg" xml:space="preserve"><value>Keine unterstützte JPEG-Scan-Konfiguration gefunden.</value></data>
+  <data name="NetworkScanner" xml:space="preserve"><value>Netzwerkscanner</value></data>
+  <data name="Black" xml:space="preserve"><value>Schwarz</value></data>
+  <data name="Unavailable" xml:space="preserve"><value>Nicht verfügbar</value></data>
+  <data name="Unknown" xml:space="preserve"><value>Unbekannt</value></data>
+  <data name="UnsupportedSettings" xml:space="preserve"><value>Diese Auflösung oder dieser Farbmodus wird vom Scanner nicht unterstützt.</value></data>
+  <data name="MissingJobAddress" xml:space="preserve"><value>Der Scanner hat keine Auftragsadresse geliefert.</value></data>
+  <data name="UnexpectedJobAddress" xml:space="preserve"><value>Der Scanner hat eine unerwartete Auftragsadresse geliefert.</value></data>
+  <data name="InvalidJpeg" xml:space="preserve"><value>Der Scanner hat kein gültiges JPEG-Bild geliefert.</value></data>
+  <data name="ScannerBusy" xml:space="preserve"><value>Der Scanner ist gerade belegt. Bitte HP-Scanvorgänge beenden und erneut versuchen.</value></data>
+  <data name="AccessDenied" xml:space="preserve"><value>Der Drucker verweigert den Zugriff auf die Scan-Schnittstelle.</value></data>
+  <data name="HttpResponse" xml:space="preserve"><value>Druckerantwort: HTTP {0} ({1}).</value></data>
+  <data name="OcrEnabled" xml:space="preserve"><value>Texterkennung (OCR)</value></data>
+  <data name="OcrEngineLabel" xml:space="preserve"><value>OCR · ausgewählte Seite</value></data>
+  <data name="OcrLanguageLabel" xml:space="preserve"><value>Dokumentsprache</value></data>
+  <data name="OcrGerman" xml:space="preserve"><value>Deutsch</value></data>
+  <data name="OcrEnglish" xml:space="preserve"><value>Englisch</value></data>
+  <data name="OcrHoverHint" xml:space="preserve"><value>Maus über einen blauen Rahmen halten, um den Text zu lesen. Bei Bedarf auf PaddleOCR wechseln. Alles bleibt lokal.</value></data>
+  <data name="OcrSelectPage" xml:space="preserve"><value>Gesammelte Seite auswählen, um den Text zu prüfen.</value></data>
+  <data name="OcrOff" xml:space="preserve"><value>OCR aus · PDF nur mit Bildern.</value></data>
+  <data name="OcrRecognizing" xml:space="preserve"><value>Text wird erkannt …</value></data>
+  <data name="OcrWordCount" xml:space="preserve"><value>{0} Wörter · Text per Hover</value></data>
+  <data name="OcrFailed" xml:space="preserve"><value>Texterkennung fehlgeschlagen: {0}</value></data>
+  <data name="OcrLanguageMissing" xml:space="preserve"><value>Windows-OCR-Sprache {0} ist nicht installiert. Andere Sprache oder PaddleOCR wählen.</value></data>
+  <data name="OcrNotReady" xml:space="preserve"><value>Vor dem Speichern eines OCR-PDFs alle Seiten erkennen lassen.</value></data>
+  <data name="OcrSavingPage" xml:space="preserve"><value>Texterkennung · Seite {0} von {1} …</value></data>
+  <data name="PdfOcrHint" xml:space="preserve"><value>In der angezeigten Reihenfolge · mit markierbarem Text</value></data>
+</root>
