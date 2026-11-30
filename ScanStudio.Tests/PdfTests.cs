@@ -75,6 +75,42 @@ public class PdfTests
     }
 
     [Fact]
+    public void CorrectedColorPdfIsCompactWithoutReducingResolutionOrDroppingOcr()
+    {
+        const int width = 1024, height = 1536;
+        var pixels = new byte[width * height * 3];
+        var random = new Random(17);
+        for (var i = 0; i < pixels.Length; i++) pixels[i] = (byte)random.Next(185, 241);
+        var bitmap = BitmapSource.Create(width, height, 300, 300, PixelFormats.Rgb24, null, pixels, width * 3);
+        bitmap.Freeze();
+        var encoder = new JpegBitmapEncoder { QualityLevel = 95 };
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var source = new MemoryStream(); encoder.Save(source);
+        var original = source.ToArray();
+        var page = ScanPage.FromJpeg(original, 300, "RGB24");
+        page.Adjustments = new(-5, 15, 10);
+        page.SetOcr(new(page.OcrBackend, page.OcrLanguage, page.Adjustments,
+            [new("Searchable", new System.Windows.Rect(40, 60, 180, 35))]));
+        var losslessBytes = page.GetExportImage().Length;
+        var path = Path.Combine(Path.GetTempPath(), $"scan-studio-{Guid.NewGuid():N}.pdf");
+        try
+        {
+            Assert.Equal(1, PdfExporter.Save([page], path, includeOcr: true));
+            Assert.True(new FileInfo(path).Length < losslessBytes / 2, "Corrected scan should be substantially smaller than its lossless image.");
+            using var pdf = UglyToad.PdfPig.PdfDocument.Open(path);
+            var exported = pdf.GetPage(1);
+            var image = Assert.Single(exported.GetImages());
+            Assert.Equal(width, image.WidthInSamples);
+            Assert.Equal(height, image.HeightInSamples);
+            Assert.Equal(width * 72.0 / 300, exported.Width, 2);
+            Assert.Equal(height * 72.0 / 300, exported.Height, 2);
+            Assert.Equal("Searchable", exported.Text);
+            Assert.Equal(original, page.Jpeg);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void RecognitionIsInvalidatedByCorrectionsEngineAndLanguageButNotRotation()
     {
         var page = CreatePage(400, 600, 200);

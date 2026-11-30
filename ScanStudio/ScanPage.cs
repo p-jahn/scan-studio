@@ -70,13 +70,15 @@ public sealed class ScanPage : INotifyPropertyChanged
         Changed(nameof(DisplayPreview));
     }
 
-    public byte[] GetExportImage(ImageAdjustments? adjustments = null)
+    public byte[] GetExportImage(ImageAdjustments? adjustments = null, int? jpegQuality = null)
     {
         var settings = adjustments ?? Adjustments;
         if (settings == default) return Jpeg;
         using var original = new MemoryStream(Jpeg, writable: false);
         var decoder = BitmapDecoder.Create(original, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        var encoder = new PngBitmapEncoder();
+        BitmapEncoder encoder = jpegQuality is { } quality
+            ? new JpegBitmapEncoder { QualityLevel = quality }
+            : new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(settings.Apply(decoder.Frames[0])));
         using var output = new MemoryStream();
         encoder.Save(output);

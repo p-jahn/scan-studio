@@ -28,7 +28,7 @@ public static class PdfExporter
                     var page = document.AddPage();
                     page.Width = XUnit.FromPoint(sideways ? height : width);
                     page.Height = XUnit.FromPoint(sideways ? width : height);
-                    using var stream = new MemoryStream(scan.GetExportImage(), writable: false);
+                    using var stream = new MemoryStream(scan.GetExportImage(jpegQuality: 92), writable: false);
                     using var image = XImage.FromStream(stream);
                     using var graphics = XGraphics.FromPdfPage(page);
                     switch (scan.Rotation)
