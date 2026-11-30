@@ -1,4 +1,5 @@
 using System.IO;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -8,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ModelContextProtocol.Client;
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ScanStudio;
 
@@ -32,7 +34,7 @@ internal static class McpSmoke
     public static void RunApplication(string directory, bool real)
     {
         output = directory;
-        using var fake = real ? null : new ConnectionSmoke.DeviceServer { Online = true };
+        using var fake = real ? null : new ConnectionSmoke.DeviceServer { Online = true, Model = "DeskJet 2700 All-in-One Printer series" };
         var profile = Path.Combine(output, "profile");
         var device = real ? PrinterDevice.Load(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScanStudio"))
             ?? throw new InvalidOperationException("No previously configured real device.") : new PrinterDevice("Synthetic test scanner", fake!.Address, "device-a");
@@ -87,11 +89,45 @@ internal static class McpSmoke
         Check(status.GetProperty("online").GetBoolean() && status.GetProperty("capturedAt").ValueKind == JsonValueKind.String, "Device diagnostics include a capture timestamp");
 
         var id = session.Document.Id;
-        var scan = await Call(client, "scan_start", new() { ["documentId"] = id, ["requestId"] = "physical-scan", ["dpi"] = 300 });
+        var updates = new List<(double Seconds, double Percent)>();
+        var clock = Stopwatch.StartNew();
+        var firstUpdate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var progress = new Progress<ProgressNotificationValue>(p =>
+        {
+            updates.Add((clock.Elapsed.TotalSeconds, p.Progress));
+            if (p.Progress > 0 && p.Progress < 100) firstUpdate.TrySetResult();
+        });
+        Control<TabItem>("ScanTab").IsSelected = true;
+        var waitingPreview = client.CallToolAsync("scan_start", new Dictionary<string, object?> { ["documentId"] = id, ["requestId"] = "quick-preview", ["preview"] = true, ["colorMode"] = "Grayscale8" }, progress);
+        await firstUpdate.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Check(!waitingPreview.IsCompleted && !Control<ProgressBar>("BusyProgress").IsIndeterminate && Control<ProgressBar>("BusyProgress").Value > 0, "HTTP streams estimated progress while the scan is running and the UI shows the same determinate progress");
+        app.ThemeMode = ThemeMode.Light; await Task.Delay(100); Capture("scan-progress-light.png");
+        app.ThemeMode = ThemeMode.Dark; await Task.Delay(100); Capture("scan-progress-dark.png");
+        var quickResult = await waitingPreview;
+        Check(quickResult.IsError != true && quickResult.StructuredContent!.Value.GetProperty("state").GetString() == "completed", "Default MCP scan waits and returns the completed job without polling");
+        await Until(() => updates.Count > 0 && updates[^1].Percent == 100);
+        Check(updates.Select(p => p.Percent).SequenceEqual(new double[] { 0, 30, 60, 100 }), "Short scan omits the subsecond final intermediate step and jumps directly to 100 on completion");
+        Check(updates.Take(updates.Count - 1).Zip(updates.Skip(1).Take(updates.Count - 2)).All(p => p.Second.Seconds - p.First.Seconds >= 0.95), "Intermediate MCP notifications are throttled to at most 1 Hz");
+        Check(Control<ProgressBar>("BusyProgress").Value == 100 && !session.Busy, "UI reaches 100 only after the scan successfully completes");
+        Capture("scan-completed-dark.png");
+        app.ThemeMode = ThemeMode.Light; await Task.Delay(100); Capture("scan-completed-light.png");
+        Check(session.QuickPreview?.Dpi == 75 && session.Document.Pages.Count == 0, "MCP preview without DPI uses 75 DPI and adds no PDF page");
+        Check(Control<Button>("PreviewButton").IsEnabled, "UI preview is available on a scanner supporting 75 DPI");
+        var invalidPreview = await Call(client, "scan_start", new() { ["documentId"] = id, ["requestId"] = "invalid-preview", ["preview"] = true, ["dpi"] = 300 }, error: true);
+        var invalidJob = session.GetJob(invalidPreview.GetProperty("id").GetString()!);
+        await invalidJob.Completion;
+        Check(invalidJob.State == "failed" && session.Document.Pages.Count == 0, "MCP preview rejects explicitly requested 300 DPI");
+        var previousPreview = session.QuickPreview;
+        Control<ComboBox>("DpiBox").SelectedItem = 300;
+        Control<Button>("PreviewButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await Until(() => !session.Busy && !ReferenceEquals(previousPreview, session.QuickPreview));
+        Check(session.QuickPreview?.Dpi == 75 && session.Document.Pages.Count == 0, "UI preview uses 75 DPI even with 300 DPI selected for document scans");
+        var scan = await Call(client, "scan_start", new() { ["documentId"] = id, ["requestId"] = "physical-scan", ["wait"] = false });
         var jobId = scan.GetProperty("id").GetString()!;
-        var duplicate = await Call(client, "scan_start", new() { ["documentId"] = id, ["requestId"] = "physical-scan", ["dpi"] = 300 });
+        var duplicate = await Call(client, "scan_start", new() { ["documentId"] = id, ["requestId"] = "physical-scan", ["wait"] = false });
         Check(duplicate.GetProperty("id").GetString() == jobId, "Retrying a scan request returns the same job, not another physical scan");
         await Finish(client, jobId);
+        Check(session.Document.Pages[0].Dpi == 300, "MCP document scan without DPI still defaults to 300 DPI");
         Check(session.Document.Pages.Count == 1 && Control<ListBox>("PageList").Items.Count == 1, "MCP scan appears immediately in the desktop page list");
         window.Close();
         Check(!window.IsVisible && session.Document.Pages.Count == 1, "Closing the window preserves the running session and pages");
@@ -131,6 +167,24 @@ internal static class McpSmoke
             Check(image.MimeType == "image/jpeg" && bitmap.PixelWidth == 1400 && bitmap.PixelHeight == 1050, "Stdio preserves actual bounded/rotated MCP image bytes");
             var original = await bridge.CallToolAsync("page_get_preview", new Dictionary<string, object?> { ["documentId"] = id, ["pageId"] = first.Id, ["original"] = true });
             Check(!original.Content.OfType<ImageContentBlock>().Single().Data.Span.SequenceEqual(image.Data.Span), "Preview applies actual color corrections rather than returning the original pixels");
+            var stdioUpdates = new List<double>();
+            var stdioProgress = new Progress<ProgressNotificationValue>(p => stdioUpdates.Add(p.Progress));
+            var stdioScan = await bridge.CallToolAsync("scan_start", new Dictionary<string, object?> { ["documentId"] = id, ["requestId"] = "stdio-progress", ["preview"] = true, ["colorMode"] = "Grayscale8" }, stdioProgress);
+            await Until(() => stdioUpdates.Count > 0 && stdioUpdates[^1] == 100);
+            Check(stdioScan.IsError != true && stdioUpdates.SequenceEqual(new double[] { 0, 30, 60, 100 }), "Stdio bridge forwards token-matched progress through to completion without polling");
+        }
+        if (!real)
+        {
+            using var cancelWait = new CancellationTokenSource();
+            var retryArgs = new Dictionary<string, object?> { ["documentId"] = id, ["requestId"] = "rejoin-progress", ["preview"] = true, ["colorMode"] = "Grayscale8" };
+            var detached = client.CallToolAsync("scan_start", retryArgs, cancellationToken: cancelWait.Token);
+            await Until(() => session.LatestJob is { State: "working", ProgressPercent: > 0 });
+            var originalJob = session.LatestJob!;
+            cancelWait.Cancel();
+            try { await detached; throw new Exception("Expected cancelled tool wait."); } catch (OperationCanceledException) { }
+            Check(originalJob.State == "working", "Cancelling the MCP wait does not cancel the physical scan");
+            var rejoined = await Call(client, "scan_start", retryArgs);
+            Check(rejoined.GetProperty("id").GetString() == originalJob.Id && originalJob.State == "completed", "Retrying the same request rejoins the original scan instead of starting another one");
         }
         var recognize = await Call(client, "ocr_run", new() { ["documentId"] = id, ["requestId"] = "synthetic-ocr" });
         await Finish(client, recognize.GetProperty("id").GetString()!);

@@ -21,6 +21,7 @@
     <PackageReference Include="RapidOcrNet" Version="4.2.0" GeneratePathProperty="true" />
     <PackageReference Include="Zeroconf" Version="3.7.16" />
     <Resource Include="Assets\ScanStudio.ico" />
+    <EmbeddedResource Include="..\docs\scan-timings-deskjet-2700.json" LogicalName="ScanStudio.ScanTimings.json" />
     <Content Include="$(PkgRapidOcrNet)\models\v5\*" Link="models\v5\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

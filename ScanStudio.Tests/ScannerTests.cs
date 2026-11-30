@@ -19,8 +19,10 @@ public class ScannerTests
         </scan:ScannerCapabilities>
         """;
 
-    [Fact]
-    public async Task ScanUsesRequestedResolutionAndAreaAndReleasesJob()
+    [Theory]
+    [InlineData(300, false, "Document")]
+    [InlineData(75, true, "Preview")]
+    public async Task ScanUsesRequestedResolutionAndAreaAndReleasesJob(int dpi, bool preview, string intent)
     {
         XDocument? requestXml = null;
         var deleted = false;
@@ -43,18 +45,29 @@ public class ScannerTests
         var client = new ScannerClient(http, new Uri("http://printer.local"));
         var caps = await client.GetCapabilitiesAsync(CancellationToken.None);
         Assert.Equal("printer-17", caps.Uuid);
-        var result = await client.ScanAsync(caps, new ScanSettings(300, "Grayscale8", true), CancellationToken.None);
+        var result = await client.ScanAsync(caps with { Resolutions = [75, 100, 300] }, new ScanSettings(dpi, "Grayscale8", true, preview), CancellationToken.None);
         Assert.Equal(new byte[] { 0xff, 0xd8, 0xff, 0x12 }, result);
         Assert.True(deleted);
         string? Value(string name) => requestXml!.Descendants().First(x => x.Name.LocalName == name).Value;
-        Assert.Equal("300", Value("XResolution"));
-        Assert.Equal("300", Value("YResolution"));
+        Assert.Equal(dpi.ToString(), Value("XResolution"));
+        Assert.Equal(dpi.ToString(), Value("YResolution"));
         Assert.Equal("Grayscale8", Value("ColorMode"));
         Assert.Equal("2480", Value("Width"));
         Assert.Equal("3508", Value("Height"));
         Assert.Equal("image/jpeg", Value("DocumentFormatExt"));
         Assert.Equal("Platen", Value("InputSource"));
-        Assert.Equal("Document", Value("Intent"));
+        Assert.Equal(intent, Value("Intent"));
+    }
+
+    [Theory]
+    [InlineData(100)]
+    [InlineData(300)]
+    public async Task PreviewRejectsOtherSupportedResolutionsBeforeContactingScanner(int dpi)
+    {
+        using var http = new HttpClient(new Handler((_, _) => throw new Exception("Must not contact the scanner.")));
+        var client = new ScannerClient(http, new Uri("http://printer.local"));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.ScanAsync(
+            new("Test", [75, 100, 300], ["RGB24"], 2550, 3508, "2.63"), new(dpi, "RGB24", true, true), CancellationToken.None));
     }
 
     [Fact]
@@ -76,7 +89,7 @@ public class ScannerTests
         }));
         var client = new ScannerClient(http, new Uri("http://printer.local"));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ScanAsync(
-            new("Test", [100], ["RGB24"], 2550, 3508, "2.63"), new(100, "RGB24", false, true), cancellation.Token));
+            new("Test", [75], ["RGB24"], 2550, 3508, "2.63"), new(75, "RGB24", false, true), cancellation.Token));
         Assert.True(deleted);
     }
 

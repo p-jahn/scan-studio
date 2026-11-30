@@ -77,7 +77,7 @@ public partial class MainWindow : Window
             ColorBox.ItemsSource = caps.ColorModes.Select(x => new { Value = x, Label = Text.Get(x == "RGB24" ? "Color" : "Grayscale") }).ToArray();
             ColorBox.SelectedValue = color is string mode && caps.ColorModes.Contains(mode) ? mode : caps.ColorModes.Contains("RGB24") ? "RGB24" : caps.ColorModes[0];
             CapabilitiesText.Text = Text.Get("CapabilitySummary", string.Join(", ", caps.Resolutions), string.Join(", ", caps.ColorModes.Select(x => Text.Get(x == "RGB24" ? "Color" : "Grayscale"))));
-            PreviewHint.Text = Text.Get("PreviewHint", caps.Resolutions.Min());
+            PreviewHint.Text = Text.Get("PreviewHint", 75);
         }
         displayedCapabilities = caps;
         var status = session.Status;
@@ -86,6 +86,10 @@ public partial class MainWindow : Window
         InkText.Text = status?.Ink ?? Text.Get("OfflineNoData");
         CalibrationText.Text = status?.Calibration switch { "CalibrationRequired" => Text.Get("CalibrationRequired"), "CalibrationNotRequired" => Text.Get("CalibrationNotRequired"), null => Text.Get("OfflineNoData"), _ => status.Calibration };
         StatusText.Text = session.Message;
+        if (session.LatestJob is { Kind: "scan", State: "working", ProgressPercent: { } percent })
+            StatusText.Text += " · " + Text.Get("ScanEstimatedProgress", percent);
+        else if (session.LatestJob is { Kind: "scan", State: "completed" })
+            StatusText.Text += " · 100 %";
         if (session.Busy) CancelOcrPreview();
         syncingOcr = true;
         OcrEnabled.IsChecked = session.Document.OcrEnabled;
@@ -119,8 +123,8 @@ public partial class MainWindow : Window
     private async void Scan_Click(object sender, RoutedEventArgs e) => await AcquireAsync(false);
     private async Task AcquireAsync(bool preview)
     {
-        if (session.Capabilities is not { } caps || session.Busy) return;
-        var job = session.Scan(new(preview ? caps.Resolutions.Min() : (int)DpiBox.SelectedItem,
+        if (session.Capabilities is null || session.Busy) return;
+        var job = session.Scan(new(preview ? 75 : (int)DpiBox.SelectedItem,
             (string)ColorBox.SelectedValue, AreaBox.SelectedIndex == 0, preview));
         await job.Completion;
         if (job.State == "completed" && preview) { PageList.SelectedIndex = -1; showingPreview = true; ShowImage(); }
@@ -266,6 +270,7 @@ public partial class MainWindow : Window
         var idle = !session.Busy && !choosingDevice;
         ChooseDeviceButton.IsEnabled = idle;
         SettingsPanel.IsEnabled = idle && session.Capabilities is not null;
+        PreviewButton.IsEnabled = session.Capabilities?.Resolutions.Contains(75) == true;
         PageList.IsEnabled = idle;
         var selected = PageList.SelectedIndex;
         CorrectionsPanel.IsEnabled = idle && selected >= 0 && !showingPreview;
@@ -282,7 +287,11 @@ public partial class MainWindow : Window
         OcrPanel.IsEnabled = idle;
         OcrEngineBox.IsEnabled = OcrLanguageBox.IsEnabled = idle && selected >= 0 && !showingPreview && session.Document.OcrEnabled;
         OcrLanguageBox.IsEnabled &= OcrEngineBox.SelectedIndex == 0;
-        BusyProgress.Visibility = CancelButton.Visibility = session.Busy ? Visibility.Visible : Visibility.Collapsed;
+        var progress = session.LatestJob is { Kind: "scan" } job ? job.ProgressPercent : null;
+        BusyProgress.IsIndeterminate = progress is null;
+        BusyProgress.Value = progress ?? 0;
+        BusyProgress.Visibility = session.Busy || session.LatestJob is { Kind: "scan", State: "completed" } ? Visibility.Visible : Visibility.Collapsed;
+        CancelButton.Visibility = session.Busy ? Visibility.Visible : Visibility.Collapsed;
         Title = $"Scan Studio{(session.Document.Dirty ? " •" : "")}";
     }
     private void Cancel_Click(object sender, RoutedEventArgs e) => session.CancelCurrent();

@@ -166,6 +166,7 @@ internal static class ConnectionSmoke
         public int MaxConcurrentCapabilities;
         public volatile bool Online;
         public volatile string Uuid = "device-a";
+        public string Model = "Simuliertes Gerät · Büro";
         public readonly ConcurrentQueue<DateTime> CapabilityRequests = new();
         public Uri Address { get; }
         private readonly byte[] jpeg;
@@ -217,9 +218,10 @@ internal static class ConnectionSmoke
                             await Task.Delay(300, stop.Token);
                             body = Encoding.UTF8.GetBytes($"""
                                 <s:ScannerCapabilities xmlns:s="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:p="http://www.pwg.org/schemas/2010/12/sm">
-                                <p:MakeAndModel>Simuliertes Gerät · Büro</p:MakeAndModel><s:UUID>{Uuid}</s:UUID><p:Version>2.0</p:Version>
+                                <p:MakeAndModel>{Model}</p:MakeAndModel><s:UUID>{Uuid}</s:UUID><p:Version>2.0</p:Version>
                                 <s:PlatenInputCaps><s:MaxWidth>2550</s:MaxWidth><s:MaxHeight>3508</s:MaxHeight>
                                 <s:ColorMode>RGB24</s:ColorMode><s:ColorMode>Grayscale8</s:ColorMode><p:DocumentFormat>image/jpeg</p:DocumentFormat>
+                                <s:DiscreteResolution><s:XResolution>75</s:XResolution><s:YResolution>75</s:YResolution></s:DiscreteResolution>
                                 <s:DiscreteResolution><s:XResolution>200</s:XResolution><s:YResolution>200</s:YResolution></s:DiscreteResolution>
                                 <s:DiscreteResolution><s:XResolution>300</s:XResolution><s:YResolution>300</s:YResolution></s:DiscreteResolution>
                                 </s:PlatenInputCaps></s:ScannerCapabilities>

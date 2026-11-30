@@ -121,6 +121,7 @@ Dieses Gerät wird alle 3 Sekunden im Hintergrund geprüft. Keine automatische G
   <data name="Unavailable" xml:space="preserve"><value>Nicht verfügbar</value></data>
   <data name="Unknown" xml:space="preserve"><value>Unbekannt</value></data>
   <data name="UnsupportedSettings" xml:space="preserve"><value>Diese Auflösung oder dieser Farbmodus wird vom Scanner nicht unterstützt.</value></data>
+  <data name="PreviewDpiOnly" xml:space="preserve"><value>Vorschau-Scans sind nur mit 75 DPI möglich.</value></data>
   <data name="MissingJobAddress" xml:space="preserve"><value>Der Scanner hat keine Auftragsadresse geliefert.</value></data>
   <data name="UnexpectedJobAddress" xml:space="preserve"><value>Der Scanner hat eine unerwartete Auftragsadresse geliefert.</value></data>
   <data name="InvalidJpeg" xml:space="preserve"><value>Der Scanner hat kein gültiges JPEG-Bild geliefert.</value></data>
@@ -157,4 +158,5 @@ Dieses Gerät wird alle 3 Sekunden im Hintergrund geprüft. Keine automatische G
   <data name="OpenApp" xml:space="preserve"><value>Scan Studio öffnen</value></data>
   <data name="QuitApp" xml:space="preserve"><value>Beenden</value></data>
   <data name="QuitBusy" xml:space="preserve"><value>Laufenden Vorgang abbrechen und beenden? Ungespeicherte Seiten gehen verloren.</value></data>
+  <data name="ScanEstimatedProgress" xml:space="preserve"><value>Geschätzt: {0} %</value></data>
 </root>

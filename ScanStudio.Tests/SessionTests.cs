@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using PdfSharp.Pdf.IO;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace ScanStudio.Tests;
@@ -137,6 +138,8 @@ public sealed class SessionTests : IDisposable
         var settings = new ScanSettings(300, "RGB24", true);
         var job = session.Scan(settings, "scan-once");
         await transfer.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(job.ExpectedSeconds);
+        Assert.Null(job.ProgressPercent);
         Assert.True(session.Busy);
         Assert.Same(job, session.Scan(settings, "scan-once"));
         Assert.Throws<InvalidOperationException>(() => session.Scan(settings, "other-scan"));
@@ -144,6 +147,7 @@ public sealed class SessionTests : IDisposable
         session.CancelJob(job.Id);
         await job.Completion;
         Assert.Equal("cancelled", session.GetJob(job.Id).State);
+        Assert.NotEqual(100, job.ProgressPercent);
         Assert.True(released);
         Assert.Equal(1, posted);
         Assert.Empty(session.Document.Pages);
@@ -155,6 +159,80 @@ public sealed class SessionTests : IDisposable
         session.NewDocument(true);
         Assert.NotEqual(previous, session.Document.Id);
         Assert.Empty(session.Document.RemovedPages);
+    }
+
+    [Theory]
+    [InlineData(75, "Grayscale8", true, true, 3.3184, false)]
+    [InlineData(75, "RGB24", true, false, 4.9131, false)]
+    [InlineData(75, "RGB24", false, false, 4.9516, false)]
+    [InlineData(300, "Grayscale8", true, false, 6.1664, false)]
+    [InlineData(600, "RGB24", true, false, 68.6673, false)]
+    [InlineData(75, "Grayscale8", true, true, 3.3184, true)]
+    public async Task ScanProgressIsThrottledSkipsTheLastSubsecondStepAndCompletesOnlyOnSuccess(
+        int dpi, string mode, bool a4, bool preview, double expectedSeconds, bool cancel)
+    {
+        var clock = new FakeTimeProvider();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var jpeg = Page().Jpeg;
+        var capabilities = Capabilities.Replace("Test scanner", "DeskJet 2700 All-in-One Printer series")
+            .Replace("<scan:SettingProfile>", """
+                <scan:SettingProfile><scan:ColorMode>Grayscale8</scan:ColorMode>
+                <scan:DiscreteResolution><scan:XResolution>75</scan:XResolution><scan:YResolution>75</scan:YResolution></scan:DiscreteResolution>
+                <scan:DiscreteResolution><scan:XResolution>600</scan:XResolution><scan:YResolution>600</scan:YResolution></scan:DiscreteResolution>
+                """);
+        using var client = new HttpClient(new Handler(async (request, token) =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.Created);
+                response.Headers.Location = new Uri("/eSCL/ScanJobs/progress", UriKind.Relative);
+                return response;
+            }
+            if (request.RequestUri!.AbsolutePath.EndsWith("NextDocument"))
+            {
+                await release.Task.WaitAsync(token);
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(jpeg) };
+            }
+            return new(HttpStatusCode.OK) { Content = new StringContent(capabilities) };
+        }));
+        new PrinterDevice("Test scanner", new Uri("http://scanner.invalid"), "test").Save(directory);
+        await using var session = new ScanSession(directory, client, timeProvider: clock);
+        await session.CheckConnectionAsync();
+        var job = session.Scan(new(dpi, mode, a4, preview));
+        Assert.Equal(expectedSeconds, job.ExpectedSeconds!.Value, 4);
+        Assert.Equal(0, job.ProgressPercent);
+        Assert.True(job.ProgressIsEstimated);
+        var updates = new List<(DateTimeOffset At, int Percent)>();
+        job.ProgressChanged += (_, _) => updates.Add((clock.GetUtcNow(), job.ProgressPercent!.Value));
+        async Task Advance(double seconds, int? expected = null)
+        {
+            var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnChange(object? sender, EventArgs e) => changed.TrySetResult();
+            job.ProgressChanged += OnChange;
+            clock.Advance(TimeSpan.FromSeconds(seconds));
+            if (expected is not null) await changed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            else await Task.Delay(30);
+            job.ProgressChanged -= OnChange;
+            if (expected is not null) Assert.Equal(expected, job.ProgressPercent);
+        }
+        await Advance(0.999);
+        Assert.Empty(updates);
+        await Advance(0.001, (int)(100 / expectedSeconds));
+        await Advance(expectedSeconds - 2.1, Math.Min(95, (int)((expectedSeconds - 1.1) / expectedSeconds * 100)));
+        var beforeLastStep = job.ProgressPercent;
+        var count = updates.Count;
+        await Advance(1);
+        await Advance(10);
+        Assert.Equal(beforeLastStep, job.ProgressPercent);
+        Assert.Equal(count, updates.Count);
+        Assert.Equal("working", job.State);
+        Assert.All(updates.Zip(updates.Skip(1)), pair => Assert.True((pair.Second.At - pair.First.At).TotalSeconds >= 1));
+        if (cancel) session.CancelJob(job.Id); else release.SetResult();
+        await job.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(cancel ? "cancelled" : "completed", job.State);
+        Assert.False(job.ProgressIsEstimated);
+        if (cancel) Assert.DoesNotContain(updates, u => u.Percent == 100);
+        else { Assert.Equal(100, job.ProgressPercent); Assert.Equal(100, updates[^1].Percent); }
     }
 
     private static ScanPage Page()

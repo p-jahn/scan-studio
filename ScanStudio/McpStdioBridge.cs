@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
@@ -71,8 +72,19 @@ public static class McpStdioBridge
                 {
                     ListToolsHandler = async (request, ct) => await (await GetClientAsync(request.Server).ConfigureAwait(false))
                         .ListToolsAsync(request.Params ?? new ListToolsRequestParams(), ct).ConfigureAwait(false),
-                    CallToolHandler = async (request, ct) => await (await GetClientAsync(request.Server).ConfigureAwait(false))
-                        .CallToolAsync(request.Params ?? throw new InvalidOperationException("Missing tool call parameters."), ct).ConfigureAwait(false)
+                    CallToolHandler = async (request, ct) =>
+                    {
+                        var upstream = await GetClientAsync(request.Server).ConfigureAwait(false);
+                        var parameters = request.Params ?? throw new InvalidOperationException("Missing tool call parameters.");
+                        // Keep the original token and forward only this request's notifications.
+                        await using var registration = upstream.RegisterNotificationHandler(NotificationMethods.ProgressNotification, async (notification, token) =>
+                        {
+                            var update = JsonSerializer.SerializeToElement(notification.Params).Deserialize<ProgressNotificationParams>();
+                            if (parameters.ProgressToken is { } expected && update?.ProgressToken == expected)
+                                await request.Server.NotifyProgressAsync(update, token).ConfigureAwait(false);
+                        });
+                        return await upstream.CallToolAsync(parameters, ct).ConfigureAwait(false);
+                    }
                 }
             };
             await using var stdio = new StdioServerTransport(options, NullLoggerFactory.Instance);

@@ -9,6 +9,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
@@ -91,14 +92,39 @@ public sealed class McpTools(ScanSession session, Dispatcher dispatcher)
         return DocumentInfo();
     });
 
-    [McpServerTool(Name = "scan_start", Destructive = false, OpenWorld = false), Description("Physically scan one sheet and append it to the shared document. Returns a job ID; poll job_get. Reuse the same requestId and arguments after a connection error to avoid scanning twice. preview=true scans at the requested DPI without adding a PDF page; choose the lowest supported DPI for a fast preview. page_get_preview instead reads an existing page without scanning.")]
-    public Task<CallToolResult> Scan(string documentId, [Description("Unique operation label; reuse it only when retrying this same scan.")] string requestId,
-        int dpi = 300, string colorMode = "RGB24", bool a4 = true, bool preview = false) => Read(() =>
+    [McpServerTool(Name = "scan_start", Destructive = false, OpenWorld = false), Description("Physically scan one sheet and append it to the shared document. By default waits for completion and returns the final job with result.pageId; no polling needed. Clients supplying a progress token receive estimated 0–100 progress with intermediate updates at most once per second and 100 only on success. Estimates use a fixed measured device profile, not hardware progress; unknown devices have no percentage estimate. wait=false returns the job immediately for job_get/job_cancel. Losing or cancelling the tool connection does not cancel the physical scan. Reuse the same requestId and scan arguments to rejoin after a connection error without scanning twice. preview=true scans only at 75 DPI without adding a PDF page; other preview DPI values are rejected. page_get_preview reads an existing page without scanning.")]
+    public async Task<CallToolResult> Scan(string documentId, [Description("Unique operation label; reuse it only when retrying this same scan.")] string requestId,
+        IProgress<ProgressNotificationValue> progress, CancellationToken cancellationToken,
+        [Description("Omit for 300 DPI document scans or 75 DPI preview scans.")] int? dpi = null, string colorMode = "RGB24", bool a4 = true, bool preview = false,
+        [Description("true waits and streams progress; false returns immediately with a job ID.")] bool wait = true)
     {
-        Document(documentId);
-        ValidateRequest(requestId);
-        return session.Scan(new(dpi, colorMode, a4, preview), requestId);
-    });
+        ScanJob? job = null;
+        int? reported = null;
+        void Forward(object? sender, EventArgs e)
+        {
+            if (job?.ProgressPercent is not { } percent || percent == reported) return;
+            reported = percent;
+            try { progress.Report(new() { Progress = percent, Total = 100, Message = job.ProgressIsEstimated ? Text.Get("ScanEstimatedProgress", percent) : job.Message }); }
+            catch (Exception error) when (error is IOException or ObjectDisposedException or OperationCanceledException or McpException) { }
+        }
+        try
+        {
+            await dispatcher.InvokeAsync(() =>
+            {
+                Document(documentId); ValidateRequest(requestId);
+                job = session.Scan(new(dpi ?? (preview ? 75 : 300), colorMode, a4, preview), requestId);
+                if (wait) { job.ProgressChanged += Forward; Forward(null, EventArgs.Empty); }
+            });
+            if (wait) await job!.Completion.WaitAsync(cancellationToken);
+            return await Read(() => Result(job, wait && job!.State is "failed" or "cancelled"));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception error) { return Result(new { error = error.Message }, true); }
+        finally
+        {
+            if (job is not null && wait) await dispatcher.InvokeAsync(() => job.ProgressChanged -= Forward);
+        }
+    }
 
     [McpServerTool(Name = "pages_delete", Destructive = false, OpenWorld = false), Description("Move selected active pages into the session-only recycle bin. They are omitted from PDF and OCR search; pages_restore can restore them until full-document saving or a new document clears the bin.")]
     public Task<CallToolResult> DeletePages(string documentId, string[] pageIds, long expectedRevision) => Read(() =>

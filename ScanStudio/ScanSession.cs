@@ -12,6 +12,16 @@ public sealed class ScanJob
     public string Message { get; internal set; } = "";
     public object? Result { get; internal set; }
     public string? Error { get; internal set; }
+    public int? ProgressPercent { get; private set; }
+    public double? ExpectedSeconds { get; internal set; }
+    public bool ProgressIsEstimated => Kind == "scan" && State == "working" && ExpectedSeconds is not null;
+    public event EventHandler? ProgressChanged;
+    internal void ReportProgress(int percent)
+    {
+        if (ProgressPercent == percent) return;
+        ProgressPercent = percent;
+        ProgressChanged?.Invoke(this, EventArgs.Empty);
+    }
     public DateTimeOffset StartedAt { get; } = DateTimeOffset.Now;
     [JsonIgnore] public Task Completion { get; internal set; } = Task.CompletedTask;
     [JsonIgnore] internal CancellationTokenSource Cancellation { get; } = new();
@@ -23,6 +33,7 @@ public sealed class ScanSession : IAsyncDisposable
 {
     private readonly HttpClient http;
     private readonly string profile;
+    private readonly TimeProvider timeProvider;
     private readonly OcrService ocr = new();
     private readonly Dictionary<string, (string Signature, ScanJob Job)> requests = [];
     private readonly Dictionary<string, ScanJob> jobs = [];
@@ -38,13 +49,15 @@ public sealed class ScanSession : IAsyncDisposable
     public string ConnectionError { get; private set; } = "";
     public string Message { get; private set; } = Text.Get("StartHint");
     public bool Busy => currentJob is not null;
+    public ScanJob? LatestJob { get; private set; }
     public ScanPage? QuickPreview { get; private set; }
     public string ExportDirectory { get; }
     public event EventHandler? Changed;
 
-    public ScanSession(string profileDirectory, HttpClient? client = null, string? exportDirectory = null)
+    public ScanSession(string profileDirectory, HttpClient? client = null, string? exportDirectory = null, TimeProvider? timeProvider = null)
     {
         profile = profileDirectory;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
         http = client ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
         Device = PrinterDevice.Load(profile);
         ExportDirectory = exportDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "scans");
@@ -134,15 +147,44 @@ public sealed class ScanSession : IAsyncDisposable
         return StartJob("scan", requestId, $"{documentId}:{settings}", TimeSpan.FromMinutes(5), async token =>
         {
             if (Device is null || Capabilities is null) throw new InvalidOperationException("device_offline: No configured device is online.");
+            var job = currentJob!;
+            job.ExpectedSeconds = ScanTiming.ExpectedSeconds(Capabilities, settings);
+            if (job.ExpectedSeconds is not null) job.ReportProgress(0);
             SetMessage(settings.Preview ? Text.Get("ScanningPreview") : Text.Get("ScanningPage", settings.Dpi));
-            var bytes = await new ScannerClient(http, Device.Address).ScanAsync(Capabilities, settings, token);
-            var page = await Task.Run(() => ScanPage.FromJpeg(bytes, settings.Dpi, settings.ColorMode), token);
-            token.ThrowIfCancellationRequested();
-            if (settings.Preview) QuickPreview = page;
-            else Document.Add(page);
-            SetMessage(settings.Preview ? Text.Get("PreviewFinished") : Text.Get("PageAdded", page.Number));
-            return new { documentId, pageId = page.Id, preview = settings.Preview };
+            using var progressStop = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var progress = ReportScanProgressAsync(job, progressStop.Token);
+            try
+            {
+                var bytes = await new ScannerClient(http, Device.Address).ScanAsync(Capabilities, settings, token);
+                var page = await Task.Run(() => ScanPage.FromJpeg(bytes, settings.Dpi, settings.ColorMode), token);
+                token.ThrowIfCancellationRequested();
+                if (settings.Preview) QuickPreview = page;
+                else Document.Add(page);
+                SetMessage(settings.Preview ? Text.Get("PreviewFinished") : Text.Get("PageAdded", page.Number));
+                return new { documentId, pageId = page.Id, preview = settings.Preview };
+            }
+            finally { progressStop.Cancel(); await progress; }
         });
+    }
+
+    private async Task ReportScanProgressAsync(ScanJob job, CancellationToken token)
+    {
+        if (job.ExpectedSeconds is not { } expected) return;
+        var started = timeProvider.GetTimestamp();
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), timeProvider, token);
+                var elapsed = timeProvider.GetElapsedTime(started).TotalSeconds;
+                // Omit a final intermediate step less than one second before expected completion.
+                if (expected - elapsed < 1) return;
+                var percent = Math.Min(95, (int)(elapsed / expected * 100));
+                if (percent != job.ProgressPercent) { job.ReportProgress(percent); Notify(); }
+                if (percent == 95) return;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     public ScanJob Recognize(IReadOnlyList<string> pageIds, string? requestId = null)
@@ -203,6 +245,7 @@ public sealed class ScanSession : IAsyncDisposable
         if ((Document.Dirty || Document.RemovedPages.Count > 0) && !discard)
             throw new InvalidOperationException("confirmation_required: Starting a new document discards the current pages and recycle bin. Set discard=true to confirm.");
         Document.New(); QuickPreview = null;
+        LatestJob = null;
         SetMessage(Text.Get("NewDocumentHint"));
     }
 
@@ -221,6 +264,7 @@ public sealed class ScanSession : IAsyncDisposable
         var job = new ScanJob { Kind = kind };
         job.Cancellation.CancelAfter(timeout);
         currentJob = job;
+        LatestJob = job;
         jobs.Add(job.Id, job);
         if (requestId is not null) requests.Add(requestId, ($"{kind}:{signature}", job));
         job.Completion = ExecuteAsync();
@@ -236,6 +280,7 @@ public sealed class ScanSession : IAsyncDisposable
                 job.Cancellation.Token.ThrowIfCancellationRequested();
                 job.Result = await action(job.Cancellation.Token);
                 job.State = "completed";
+                if (job.Kind == "scan") job.ReportProgress(100);
             }
             catch (OperationCanceledException) { job.State = "cancelled"; SetMessage(Text.Get("Canceled")); }
             catch (Exception error) { job.State = "failed"; job.Error = error.Message; SetMessage(Text.Get("OperationFailed", error.Message)); }

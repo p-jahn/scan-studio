@@ -61,6 +61,8 @@ public sealed class ScannerClient(HttpClient http, Uri address)
 
     public async Task<byte[]> ScanAsync(ScannerCapabilities caps, ScanSettings settings, CancellationToken cancellationToken)
     {
+        if (settings.Preview && settings.Dpi != 75)
+            throw new ArgumentException(Text.Get("PreviewDpiOnly"));
         if (!caps.Resolutions.Contains(settings.Dpi) || !caps.ColorModes.Contains(settings.ColorMode))
             throw new ArgumentException(Text.Get("UnsupportedSettings"));
         var width = settings.A4 ? Math.Min(2480, caps.MaxWidth) : caps.MaxWidth;
