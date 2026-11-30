@@ -8,6 +8,7 @@ A Windows desktop Jellyware for scanning and printer information, to replace the
 - Local Windows OCR or PaddleOCR for searchable PDFs, with recognized text visible on hover.
 - HP device status and ink information where supported.
 - Light/dark mode and German/English follow Windows automatically.
+- Background tray mode and an optional local MCP server for AI clients.
 
 ## Build and run
 
@@ -25,7 +26,17 @@ Keep the printer on the same network. Allow discovery through Windows Firewall o
 
 Windows OCR needs the selected document language installed in Windows. PaddleOCR includes its own multilingual Latin model. Both run locally; OCR results can contain mistakes.
 
-Pages remain in memory until exported. There is no autosave or recovery after a crash.
+Closing the window keeps Scan Studio running in the system tray. Click its icon to reopen; right-click it to quit. Start `ScanStudio.exe --background` to skip opening the window.
+
+PDFs default to `%USERPROFILE%\scans`. Removed pages can be restored in the UI or through MCP until a successful full-document export or starting a new document. Adding more scans does not clear them. Pages stay in memory while the app runs; quitting or a crash loses unsaved work.
+
+## MCP access
+
+In **Background & MCP**, enable local access and copy the connection configuration for your client. Choose **Streamable HTTP** or **stdio** to match the client. Keep Scan Studio running, including for stdio connections; all clients and the UI share one document. Access is off until enabled and only listens on `127.0.0.1`, authenticated with a per-profile token. Keep the copied configuration private.
+
+Tools provide device diagnostics, scanning, page previews, adjustments, page order/removal/restoration, Windows/Paddle OCR, text search and PDF export. Long-running operations return job IDs for status and cancellation. Reuse a request ID when retrying an interrupted scan/export call, so it does not run twice. Editing tools require the current document revision to avoid overwriting another client's changes.
+
+OCR and image processing stay local, but an AI client may send retrieved scans or text to its provider. Only connect trusted clients. PDF export accepts absolute paths; replacing an existing file requires explicit permission.
 
 ## License
 

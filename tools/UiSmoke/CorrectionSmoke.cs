@@ -65,10 +65,10 @@ internal static class CorrectionSmoke
         // Generate fixtures so a clean checkout needs no private scans or physical scanner.
         var grayscalePage = CreateSample(grayscale: true);
         grayscalePage.Number = 1;
-        pages.Add(grayscalePage);
+        window.Session.Document.Add(grayscalePage);
         var colorFixture = CreateSample();
         colorFixture.Number = 2;
-        pages.Add(colorFixture);
+        window.Session.Document.Add(colorFixture);
         list.SelectedIndex = 1;
         var colorPage = (ScanPage)list.SelectedItem;
         var originalHash = SHA256.HashData(colorPage.Jpeg);
@@ -101,11 +101,11 @@ internal static class CorrectionSmoke
             "Rotation and reordering retain corrections on the right page");
         await Save("synthetic-multipage-corrected.pdf");
         Check(!window.Title.Contains('•'), "Saving corrected pages clears unsaved marker");
-        pages.Clear();
+        window.Session.NewDocument(true);
 
         var sample = CreateSample();
         sample.Number = 1;
-        pages.Add(sample);
+        window.Session.Document.Add(sample);
         list.SelectedIndex = 0;
         await Task.Delay(200);
         PdfExporter.Save([sample], Path.Combine(output, "synthetic-original.pdf"));
@@ -118,7 +118,7 @@ internal static class CorrectionSmoke
         await Save("synthetic-edited.pdf");
         var graySample = CreateSample(grayscale: true);
         graySample.Number = 2;
-        pages.Add(graySample);
+        window.Session.Document.Add(graySample);
         list.SelectedIndex = 1;
         window.Width = window.MinWidth;
         window.Height = window.MinHeight;
@@ -126,6 +126,7 @@ internal static class CorrectionSmoke
         Check(Control<Slider>("BrightnessSlider").IsEnabled && !Control<Slider>("SaturationSlider").IsEnabled, "Offline grayscale page allows brightness and contrast only");
         Capture("corrections-grayscale-minimum-light.png");
         while (pages.Count > 0) { list.SelectedIndex = 0; Click("DeleteButton"); }
+        window.Session.NewDocument(true);
         window.Close();
         Check(app.Windows.Count == 0, "Correction window closes without outstanding work or dialogs");
     }

@@ -8,7 +8,6 @@ namespace ScanStudio;
 
 public partial class MainWindow
 {
-    private readonly OcrService ocrService = new();
     private readonly DispatcherTimer ocrTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private CancellationTokenSource? ocrCancellation;
     private (ScanPage Page, OcrBackend Backend, string Language, ImageAdjustments Adjustments)? activeOcr;
@@ -25,10 +24,11 @@ public partial class MainWindow
 
     private void OcrOptions_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (syncingOcr || PageList.SelectedItem is not ScanPage page) return;
-        page.OcrBackend = OcrEngineBox.SelectedIndex == 1 ? OcrBackend.Paddle : OcrBackend.Windows;
-        page.OcrLanguage = OcrLanguageBox.SelectedIndex == 0 ? "de-DE" : "en-US";
-        dirty = true;
+        if (syncingOcr || session.Busy || PageList.SelectedItem is not ScanPage page) return;
+        var backend = OcrEngineBox.SelectedIndex == 1 ? OcrBackend.Paddle : OcrBackend.Windows;
+        var language = OcrLanguageBox.SelectedIndex == 0 ? "de-DE" : "en-US";
+        page.OcrBackend = backend;
+        page.OcrLanguage = language;
         UpdateControls();
         ScheduleOcr();
     }
@@ -36,7 +36,7 @@ public partial class MainWindow
     private void OcrEnabled_Changed(object sender, RoutedEventArgs e)
     {
         if (syncingOcr) return;
-        if (pages.Count > 0) dirty = true;
+        session.Document.OcrEnabled = OcrEnabled.IsChecked == true;
         UpdateControls();
         ScheduleOcr();
     }
@@ -54,7 +54,7 @@ public partial class MainWindow
         DrawOcrBoxes();
         PdfHintText.Text = Text.Get(OcrEnabled.IsChecked == true ? "PdfOcrHint" : "PdfOrderHint");
         var page = showingPreview ? null : PageList.SelectedItem as ScanPage;
-        if (closing || operation is not null || OcrEnabled.IsChecked != true || page is null)
+        if (closing || session.Busy || OcrEnabled.IsChecked != true || page is null)
         {
             CancelOcrPreview();
             OcrStatusText.Text = Text.Get(OcrEnabled.IsChecked == true ? "OcrSelectPage" : "OcrOff");
@@ -75,13 +75,13 @@ public partial class MainWindow
     private async void RecognizePreview(object? sender, EventArgs e)
     {
         ocrTimer.Stop();
-        if (closing || operation is not null || showingPreview || OcrEnabled.IsChecked != true || PageList.SelectedItem is not ScanPage page) return;
+        if (closing || session.Busy || showingPreview || OcrEnabled.IsChecked != true || PageList.SelectedItem is not ScanPage page) return;
         using var cancellation = new CancellationTokenSource();
         ocrCancellation = cancellation;
         activeOcr = (page, page.OcrBackend, page.OcrLanguage, page.Adjustments);
         try
         {
-            var result = await ocrService.RecognizeAsync(page, cancellation.Token);
+            var result = await session.RecognizePreviewAsync(page, cancellation.Token);
             if (cancellation.IsCancellationRequested || closing || !page.SetOcr(result)) return;
             if (ReferenceEquals(PageList.SelectedItem, page) && !showingPreview)
             {

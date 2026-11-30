@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Windows;
@@ -13,212 +12,124 @@ namespace ScanStudio;
 
 public partial class MainWindow : Window
 {
-    private readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-    private readonly ObservableCollection<ScanPage> pages = [];
-    private readonly string settingsDirectory;
+    private readonly ScanSession session;
+    private readonly bool ownsSession;
+    private ObservableCollection<ScanPage> pages => session.Document.Pages;
     private readonly DispatcherTimer connectionTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer correctionTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private bool syncingCorrections = true;
     private bool renderingCorrection;
     private readonly HashSet<ScanPage> pendingCorrections = [];
-    private PrinterDevice? device;
-    private Task? connectionCheck;
-    private CancellationTokenSource? connectionCancellation;
     private bool choosingDevice;
     private bool closing;
-    private ScannerClient? scanner;
-    private ScannerCapabilities? capabilities;
-    private CancellationTokenSource? operation;
-    private ScanPage? quickPreview;
     private bool showingPreview;
-    private bool dirty;
-    private bool userCanceled;
+    private ScannerCapabilities? displayedCapabilities;
+    private int displayedCount;
+    public bool HideOnClose { get; set; }
+    public bool AllowExit { get; set; }
+    public ScanSession Session => session;
 
     public MainWindow() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScanStudio")) { }
-
-    public MainWindow(string settingsDirectory)
+    public MainWindow(string settingsDirectory) : this(new ScanSession(settingsDirectory), true) { }
+    public MainWindow(ScanSession session, bool ownsSession = false)
     {
+        this.session = session;
+        this.ownsSession = ownsSession;
         InitializeComponent();
-        this.settingsDirectory = settingsDirectory;
         PageList.ItemsSource = pages;
-        device = PrinterDevice.Load(settingsDirectory);
-        DeviceText.Text = device?.DisplayName ?? Text.Get("NoDevice");
-        DeviceAddressText.Text = device?.Address.AbsoluteUri ?? Text.Get("NoDevice");
-        connectionTimer.Tick += async (_, _) => await CheckConnectionAsync();
+        RemovedPageList.ItemsSource = session.Document.RemovedPages;
+        connectionTimer.Tick += async (_, _) => await session.CheckConnectionAsync();
         correctionTimer.Tick += RenderCorrection;
         ocrTimer.Tick += RecognizePreview;
+        session.Changed += SessionChanged;
         syncingCorrections = false;
         syncingOcr = false;
-        ShowImage();
-        UpdateControls();
+        if (Application.Current is App app) app.McpChanged += McpChanged;
+        RenderMcp();
+        RenderSession();
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        connectionTimer.Start();
-        if (device is null) await ChooseDeviceAsync(firstStart: true);
-        else await CheckConnectionAsync();
+        if (ownsSession) connectionTimer.Start();
+        if (session.Device is null) await ChooseDeviceAsync(firstStart: true);
+        else await session.CheckConnectionAsync();
     }
 
-    private async void ChooseDevice_Click(object sender, RoutedEventArgs e) => await ChooseDeviceAsync(firstStart: false);
+    private void SessionChanged(object? sender, EventArgs e) => RenderSession();
 
+    private void RenderSession()
+    {
+        if (closing) return;
+        var device = session.Device;
+        var caps = session.Capabilities;
+        DeviceText.Text = device?.DisplayName ?? Text.Get("NoDevice");
+        DeviceAddressText.Text = device?.Address.AbsoluteUri ?? Text.Get("NoDevice");
+        ConnectionStatusText.Text = Text.Get(caps is null ? device is null ? "NotConnected" : "Offline" : "Connected");
+        ConnectionDetailsText.Text = caps is not null ? Text.Get("DeviceReachable") : device is null ? Text.Get("NoDevice") : Text.Get("OfflineDetails", session.ConnectionError);
+        if (caps is not null && (displayedCapabilities is null || caps.Model != displayedCapabilities.Model ||
+            !caps.Resolutions.SequenceEqual(displayedCapabilities.Resolutions) || !caps.ColorModes.SequenceEqual(displayedCapabilities.ColorModes)))
+        {
+            var dpi = DpiBox.SelectedItem;
+            var color = ColorBox.SelectedValue;
+            DpiBox.ItemsSource = caps.Resolutions;
+            DpiBox.SelectedItem = dpi is int resolution && caps.Resolutions.Contains(resolution) ? resolution : caps.Resolutions.Contains(300) ? 300 : caps.Resolutions[0];
+            ColorBox.ItemsSource = caps.ColorModes.Select(x => new { Value = x, Label = Text.Get(x == "RGB24" ? "Color" : "Grayscale") }).ToArray();
+            ColorBox.SelectedValue = color is string mode && caps.ColorModes.Contains(mode) ? mode : caps.ColorModes.Contains("RGB24") ? "RGB24" : caps.ColorModes[0];
+            CapabilitiesText.Text = Text.Get("CapabilitySummary", string.Join(", ", caps.Resolutions), string.Join(", ", caps.ColorModes.Select(x => Text.Get(x == "RGB24" ? "Color" : "Grayscale"))));
+            PreviewHint.Text = Text.Get("PreviewHint", caps.Resolutions.Min());
+        }
+        displayedCapabilities = caps;
+        var status = session.Status;
+        PrinterStatusText.Text = status?.Printer == "ready" ? Text.Get("Ready") : status?.Printer ?? Text.Get("OfflineNoData");
+        ScannerStatusText.Text = status?.Scanner switch { "Idle" => Text.Get("Idle"), "Processing" => Text.Get("Busy"), null => Text.Get("OfflineNoData"), _ => status.Scanner };
+        InkText.Text = status?.Ink ?? Text.Get("OfflineNoData");
+        CalibrationText.Text = status?.Calibration switch { "CalibrationRequired" => Text.Get("CalibrationRequired"), "CalibrationNotRequired" => Text.Get("CalibrationNotRequired"), null => Text.Get("OfflineNoData"), _ => status.Calibration };
+        StatusText.Text = session.Message;
+        if (session.Busy) CancelOcrPreview();
+        syncingOcr = true;
+        OcrEnabled.IsChecked = session.Document.OcrEnabled;
+        syncingOcr = false;
+        if (pages.Count > displayedCount) { showingPreview = false; PageList.SelectedIndex = pages.Count - 1; }
+        else if (!showingPreview && PageList.SelectedIndex < 0 && pages.Count > 0) PageList.SelectedIndex = 0;
+        displayedCount = pages.Count;
+        RemovedPagesExpander.Header = Text.Get("RemovedPagesCount", session.Document.RemovedPages.Count);
+        foreach (var page in pages.Where(p => p.NeedsPreviewRefresh)) pendingCorrections.Add(page);
+        ShowImage();
+        UpdateControls();
+    }
+
+    private async void ChooseDevice_Click(object sender, RoutedEventArgs e) => await ChooseDeviceAsync(false);
     private async Task ChooseDeviceAsync(bool firstStart)
     {
-        if (operation is not null || choosingDevice || closing) return;
+        if (session.Busy || choosingDevice || closing) return;
         choosingDevice = true;
-        connectionCancellation?.Cancel();
-        if (connectionCheck is not null) await connectionCheck;
+        UpdateControls();
         try
         {
-            if (closing) return;
-            var picker = new DevicePickerWindow(http, firstStart, device) { Owner = this };
-            if (picker.ShowDialog() == true && picker.SelectedDevice is { } selected)
-            {
-                device = selected;
-                SetOffline(Text.Get("CheckingAvailability"));
-                DeviceText.Text = selected.DisplayName;
-                DeviceAddressText.Text = selected.Address.AbsoluteUri;
-                RememberDevice();
-            }
+            using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+            var picker = new DevicePickerWindow(http, firstStart, session.Device) { Owner = this };
+            if (picker.ShowDialog() == true && picker.SelectedDevice is { } selected) await session.SelectDeviceAsync(selected);
         }
-        finally { choosingDevice = false; }
-        await CheckConnectionAsync();
+        catch (Exception error) { StatusText.Text = Text.Get("OperationFailed", error.Message); }
+        finally { choosingDevice = false; UpdateControls(); }
     }
 
-    private async Task CheckConnectionAsync()
-    {
-        if (device is null || operation is not null || choosingDevice || closing || connectionCheck is { IsCompleted: false }) return;
-        connectionCheck = ProbeDeviceAsync();
-        await connectionCheck;
-    }
-
-    private async Task ProbeDeviceAsync()
-    {
-        var selected = device!;
-        using var cancellation = new CancellationTokenSource();
-        connectionCancellation = cancellation;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(2));
-        try
-        {
-            var client = new ScannerClient(http, selected.Address);
-            var caps = await client.GetCapabilitiesAsync(timeout.Token);
-            cancellation.Token.ThrowIfCancellationRequested();
-            if (selected.Uuid is not null && !string.Equals(selected.Uuid, caps.Uuid, StringComparison.OrdinalIgnoreCase))
-            {
-                SetOffline(Text.Get("WrongDevice"));
-                return;
-            }
-            var reconnecting = capabilities is null;
-            scanner = client;
-            capabilities = caps;
-            device = new(caps.Model, selected.Address, caps.Uuid);
-            DeviceText.Text = caps.Model;
-            ConnectionStatusText.Text = Text.Get("Connected");
-            ConnectionDetailsText.Text = Text.Get("DeviceReachable");
-            if (device != selected) RememberDevice();
-            if (reconnecting)
-            {
-                var dpi = DpiBox.SelectedItem;
-                var color = ColorBox.SelectedValue;
-                DpiBox.ItemsSource = caps.Resolutions;
-                DpiBox.SelectedItem = dpi is int resolution && caps.Resolutions.Contains(resolution) ? resolution : caps.Resolutions.Contains(300) ? 300 : caps.Resolutions[0];
-                ColorBox.ItemsSource = caps.ColorModes.Select(x => new { Value = x, Label = Text.Get(x == "RGB24" ? "Color" : "Grayscale") }).ToArray();
-                ColorBox.SelectedValue = color is string mode && caps.ColorModes.Contains(mode) ? mode : caps.ColorModes.Contains("RGB24") ? "RGB24" : caps.ColorModes[0];
-                CapabilitiesText.Text = Text.Get("CapabilitySummary", string.Join(", ", caps.Resolutions), string.Join(", ", caps.ColorModes.Select(x => Text.Get(x == "RGB24" ? "Color" : "Grayscale"))));
-                PreviewHint.Text = Text.Get("PreviewHint", PreviewDpi(caps));
-                try { await UpdateStatusAsync(timeout.Token); }
-                catch (Exception e) when (e is HttpRequestException or OperationCanceledException or System.Xml.XmlException) { }
-            }
-        }
-        catch (Exception e)
-        {
-            if (!cancellation.IsCancellationRequested && !closing) SetOffline(e is OperationCanceledException ? Text.Get("DeviceNotResponding") : e.Message);
-        }
-        finally
-        {
-            connectionCancellation = null;
-            if (!closing) UpdateControls();
-        }
-    }
-
-    private void RememberDevice()
-    {
-        try { device!.Save(settingsDirectory); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            StatusText.Text = Text.Get("SaveDeviceFailed");
-        }
-    }
-
-    private void SetOffline(string reason)
-    {
-        capabilities = null;
-        scanner = null;
-        ConnectionStatusText.Text = Text.Get("Offline");
-        ConnectionDetailsText.Text = Text.Get("OfflineDetails", reason);
-        PrinterStatusText.Text = ScannerStatusText.Text = InkText.Text = CalibrationText.Text = Text.Get("OfflineNoData");
-    }
-
-    private static int PreviewDpi(ScannerCapabilities caps) => caps.Resolutions.Min();
-    private async void Preview_Click(object sender, RoutedEventArgs e) => await AcquireAsync(preview: true);
-    private async void Scan_Click(object sender, RoutedEventArgs e) => await AcquireAsync(preview: false);
-
+    private async void Preview_Click(object sender, RoutedEventArgs e) => await AcquireAsync(true);
+    private async void Scan_Click(object sender, RoutedEventArgs e) => await AcquireAsync(false);
     private async Task AcquireAsync(bool preview)
     {
-        if (scanner is null || capabilities is null || operation is not null) return;
-        var client = scanner;
-        var caps = capabilities;
-        var settings = new ScanSettings(preview ? PreviewDpi(caps) : (int)DpiBox.SelectedItem,
-            (string)ColorBox.SelectedValue, AreaBox.SelectedIndex == 0, preview);
-        var watch = Stopwatch.StartNew();
-        await RunAsync(preview ? Text.Get("ScanningPreview") : Text.Get("ScanningPage", settings.Dpi), TimeSpan.FromMinutes(5), async token =>
-        {
-            var bytes = await client.ScanAsync(caps, settings, token);
-            token.ThrowIfCancellationRequested();
-            var page = await Task.Run(() => ScanPage.FromJpeg(bytes, settings.Dpi, settings.ColorMode), token);
-            token.ThrowIfCancellationRequested();
-            if (preview)
-            {
-                quickPreview = page;
-                PageList.SelectedIndex = -1;
-                showingPreview = true;
-            }
-            else
-            {
-                pages.Add(page);
-                Renumber();
-                showingPreview = false;
-                PageList.SelectedItem = page;
-                dirty = true;
-            }
-            ShowImage();
-            StatusText.Text = Text.Get("ScanFinished", preview ? Text.Get("PreviewFinished") : Text.Get("PageAdded", page.Number), watch.Elapsed.TotalSeconds, page.PixelWidth, page.PixelHeight);
-        });
+        if (session.Capabilities is not { } caps || session.Busy) return;
+        var job = session.Scan(new(preview ? caps.Resolutions.Min() : (int)DpiBox.SelectedItem,
+            (string)ColorBox.SelectedValue, AreaBox.SelectedIndex == 0, preview));
+        await job.Completion;
+        if (job.State == "completed" && preview) { PageList.SelectedIndex = -1; showingPreview = true; ShowImage(); }
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
-        if (scanner is null) return;
-        await RunAsync(Text.Get("QueryingStatus"), TimeSpan.FromSeconds(20), async token =>
-        {
-            await UpdateStatusAsync(token);
-            StatusText.Text = Text.Get("StatusUpdated", DateTime.Now);
-        });
-    }
-
-    private async Task UpdateStatusAsync(CancellationToken token)
-    {
-        var status = await scanner!.GetStatusAsync(token);
-        PrinterStatusText.Text = status.Printer == "ready" ? Text.Get("Ready") : status.Printer;
-        ScannerStatusText.Text = status.Scanner switch { "Idle" => Text.Get("Idle"), "Processing" => Text.Get("Busy"), _ => status.Scanner };
-        InkText.Text = status.Ink;
-        CalibrationText.Text = status.Calibration switch
-        {
-            "CalibrationRequired" => Text.Get("CalibrationRequired"),
-            "CalibrationNotRequired" => Text.Get("CalibrationNotRequired"),
-            _ => status.Calibration
-        };
+        try { await session.RefreshStatusAsync(); }
+        catch (Exception error) { StatusText.Text = Text.Get("OperationFailed", error.Message); }
     }
 
     private void PageList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -230,7 +141,7 @@ public partial class MainWindow : Window
 
     private void ShowImage()
     {
-        var page = showingPreview ? quickPreview : PageList.SelectedItem as ScanPage;
+        var page = showingPreview ? session.QuickPreview : PageList.SelectedItem as ScanPage;
         PreviewImage.Source = page?.DisplayPreview;
         PreviewSurface.Width = page?.PixelWidth ?? 1;
         PreviewSurface.Height = page?.PixelHeight ?? 1;
@@ -248,11 +159,7 @@ public partial class MainWindow : Window
         ContrastLabel.Text = Text.Get("CorrectionValue", Text.Get("Contrast"), settings.Contrast);
         SaturationLabel.Text = Text.Get("CorrectionValue", Text.Get("Saturation"), settings.Saturation);
         syncingCorrections = false;
-        if (page is not null)
-        {
-            if (settings != default) pendingCorrections.Add(page);
-            else pendingCorrections.Remove(page);
-        }
+        if (page is { NeedsPreviewRefresh: true }) pendingCorrections.Add(page);
         correctionTimer.Stop();
         if (pendingCorrections.Count > 0) correctionTimer.Start();
         SyncOcrControls();
@@ -261,18 +168,15 @@ public partial class MainWindow : Window
 
     private void Correction_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (syncingCorrections || operation is not null || showingPreview || PageList.SelectedItem is not ScanPage page) return;
+        if (syncingCorrections || session.Busy || showingPreview || PageList.SelectedItem is not ScanPage page) return;
         page.Adjustments = new((int)BrightnessSlider.Value, (int)ContrastSlider.Value, (int)SaturationSlider.Value);
-        dirty = true;
-        ShowImage();
-        UpdateControls();
     }
 
     private void ResetCorrections_Click(object sender, RoutedEventArgs e)
     {
-        if (PageList.SelectedItem is not ScanPage page || operation is not null || showingPreview) return;
+        if (PageList.SelectedItem is not ScanPage page || session.Busy || showingPreview) return;
         page.Adjustments = default;
-        dirty = true;
+        pendingCorrections.Remove(page);
         ShowImage();
         UpdateControls();
     }
@@ -289,8 +193,7 @@ public partial class MainWindow : Window
                 var page = pendingCorrections.First();
                 pendingCorrections.Remove(page);
                 await page.RefreshPreviewAsync();
-                if (!closing && !showingPreview && ReferenceEquals(PageList.SelectedItem, page))
-                    PreviewImage.Source = page.DisplayPreview;
+                if (!closing && !showingPreview && ReferenceEquals(PageList.SelectedItem, page)) PreviewImage.Source = page.DisplayPreview;
             }
         }
         catch (Exception error) { if (!closing) StatusText.Text = Text.Get("ImagePreviewFailed", error.Message); }
@@ -299,124 +202,70 @@ public partial class MainWindow : Window
 
     private void Rotate_Click(object sender, RoutedEventArgs e)
     {
-        if (PageList.SelectedItem is not ScanPage page || showingPreview) return;
-        page.Rotation = (page.Rotation + 90) % 360;
-        dirty = true;
-        ShowImage();
-        UpdateControls();
+        if (!session.Busy && PageList.SelectedItem is ScanPage page && !showingPreview) page.Rotation = (page.Rotation + 90) % 360;
     }
-
     private void MoveUp_Click(object sender, RoutedEventArgs e) => MovePage(-1);
     private void MoveDown_Click(object sender, RoutedEventArgs e) => MovePage(1);
     private void MovePage(int delta)
     {
+        if (session.Busy) return;
         var index = PageList.SelectedIndex;
         var target = index + delta;
         if (index < 0 || target < 0 || target >= pages.Count) return;
         var page = pages[index];
-        pages.Move(index, target);
-        Renumber();
+        var ids = pages.Select(p => p.Id).ToList();
+        ids.RemoveAt(index); ids.Insert(target, page.Id);
+        session.Document.Reorder(ids);
         PageList.SelectedItem = page;
-        dirty = true;
-        ShowImage();
-        UpdateControls();
     }
 
     private void Delete_Click(object sender, RoutedEventArgs e)
     {
+        if (session.Busy || PageList.SelectedItem is not ScanPage page) return;
         var index = PageList.SelectedIndex;
-        if (index < 0) return;
-        pages.RemoveAt(index);
-        Renumber();
+        session.Document.Remove([page.Id]);
         PageList.SelectedIndex = Math.Min(index, pages.Count - 1);
-        dirty = pages.Count > 0;
-        StatusText.Text = Text.Get("PageRemoved");
-        ShowImage();
-        UpdateControls();
     }
+    private void Restore_Click(object sender, RoutedEventArgs e)
+    {
+        if (session.Busy || RemovedPageList.SelectedItem is not ScanPage page) return;
+        session.Document.Restore([page.Id]);
+        PageList.SelectedItem = page;
+    }
+    private void RemovedPageList_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateControls();
 
     private void Clear_Click(object sender, RoutedEventArgs e)
     {
-        if (!ConfirmDiscard()) return;
-        pages.Clear();quickPreview = null;showingPreview = false;dirty = false;
-        ShowImage();UpdateControls();
-        StatusText.Text = Text.Get("NewDocumentHint");
+        if (session.Busy || !ConfirmDiscard()) return;
+        pendingCorrections.Clear();
+        showingPreview = false;
+        session.NewDocument(true);
     }
 
     private async void Save_Click(object sender, RoutedEventArgs e)
     {
-        if (pages.Count == 0 || operation is not null) return;
-        var dialog = new SaveFileDialog
-        {
-            Title = Text.Get("SavePdfTitle"), Filter = Text.Get("PdfFilter"),
-            DefaultExt = ".pdf", AddExtension = true, FileName = $"Scan-{DateTime.Now:yyyy-MM-dd-HHmm}.pdf",
-            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
-        };
-        if (dialog.ShowDialog(this) != true) return;
-        var snapshot = pages.ToArray();
-        var includeOcr = OcrEnabled.IsChecked == true;
-        CancelOcrPreview();
-        await RunAsync(Text.Get("SavingPdf"), TimeSpan.FromMinutes(10), async token =>
-        {
-            if (includeOcr)
-                foreach (var page in snapshot)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (page.Ocr is not null) continue;
-                    StatusText.Text = Text.Get("OcrSavingPage", page.Number, snapshot.Length);
-                    page.SetOcr(await ocrService.RecognizeAsync(page, token));
-                }
-            token.ThrowIfCancellationRequested();
-            CancelButton.Visibility = Visibility.Collapsed;
-            StatusText.Text = Text.Get("SavingPdf");
-            await Task.Run(() => PdfExporter.Save(snapshot, dialog.FileName, includeOcr));
-            dirty = false;
-            StatusText.Text = Text.Get("PdfSaved", snapshot.Length, dialog.FileName);
-        });
-    }
-
-    private void Renumber() { for (var i = 0; i < pages.Count; i++) pages[i].Number = i + 1; }
-
-    private async Task RunAsync(string text, TimeSpan timeout, Func<CancellationToken, Task> action)
-    {
-        if (operation is not null) return;
-        using var source = new CancellationTokenSource(timeout);
-        operation = source;
-        userCanceled = false;
-        StatusText.Text = text;
-        BusyProgress.Visibility = Visibility.Visible;
-        CancelButton.Visibility = Visibility.Visible;
-        UpdateControls();
+        if (pages.Count == 0 || session.Busy) return;
         try
         {
-            connectionCancellation?.Cancel();
-            if (connectionCheck is not null) await connectionCheck;
-            await action(source.Token);
+            Directory.CreateDirectory(session.ExportDirectory);
+            var dialog = new SaveFileDialog
+            {
+                Title = Text.Get("SavePdfTitle"), Filter = Text.Get("PdfFilter"), DefaultExt = ".pdf", AddExtension = true,
+                FileName = $"Scan-{DateTime.Now:yyyy-MM-dd-HHmmss}.pdf", InitialDirectory = session.ExportDirectory, OverwritePrompt = true
+            };
+            if (dialog.ShowDialog(this) != true) return;
+            CancelOcrPreview();
+            await session.Export(dialog.FileName, session.Document.OcrEnabled, overwrite: true).Completion;
         }
-        catch (OperationCanceledException)
-        {
-            StatusText.Text = Text.Get(userCanceled ? "Canceled" : "OperationTimeout");
-        }
-        catch (Exception e)
-        {
-            if (e is HttpRequestException { StatusCode: null }) SetOffline(e.Message);
-            StatusText.Text = Text.Get(e is HttpRequestException ? "PrinterOperationFailed" : "OperationFailed", e.Message);
-        }
-        finally
-        {
-            operation = null;
-            BusyProgress.Visibility = CancelButton.Visibility = Visibility.Collapsed;
-            UpdateControls();
-            ScheduleOcr();
-        }
+        catch (Exception error) { StatusText.Text = Text.Get("OperationFailed", error.Message); }
     }
 
     private void UpdateControls()
     {
-        var idle = operation is null;
-        var connected = capabilities is not null;
+        if (!IsInitialized) return;
+        var idle = !session.Busy && !choosingDevice;
         ChooseDeviceButton.IsEnabled = idle;
-        SettingsPanel.IsEnabled = idle && connected;
+        SettingsPanel.IsEnabled = idle && session.Capabilities is not null;
         PageList.IsEnabled = idle;
         var selected = PageList.SelectedIndex;
         CorrectionsPanel.IsEnabled = idle && selected >= 0 && !showingPreview;
@@ -425,37 +274,30 @@ public partial class MainWindow : Window
         RotateButton.IsEnabled = DeleteButton.IsEnabled = idle && selected >= 0 && !showingPreview;
         MoveUpButton.IsEnabled = idle && selected > 0 && !showingPreview;
         MoveDownButton.IsEnabled = idle && selected >= 0 && selected < pages.Count - 1 && !showingPreview;
-        ClearButton.IsEnabled = idle && (pages.Count > 0 || quickPreview is not null);
+        ClearButton.IsEnabled = idle && (session.Document.HasContent || session.QuickPreview is not null);
         SaveButton.IsEnabled = idle && pages.Count > 0;
-        RefreshButton.IsEnabled = idle && scanner is not null;
+        RestoreButton.IsEnabled = idle && RemovedPageList.SelectedItem is ScanPage;
+        RemovedPageList.IsEnabled = idle;
+        RefreshButton.IsEnabled = idle && session.Capabilities is not null;
         OcrPanel.IsEnabled = idle;
-        OcrEngineBox.IsEnabled = OcrLanguageBox.IsEnabled = idle && selected >= 0 && !showingPreview && OcrEnabled.IsChecked == true;
+        OcrEngineBox.IsEnabled = OcrLanguageBox.IsEnabled = idle && selected >= 0 && !showingPreview && session.Document.OcrEnabled;
         OcrLanguageBox.IsEnabled &= OcrEngineBox.SelectedIndex == 0;
-        Title = $"Scan Studio{(dirty ? " •" : "")}";
+        BusyProgress.Visibility = CancelButton.Visibility = session.Busy ? Visibility.Visible : Visibility.Collapsed;
+        Title = $"Scan Studio{(session.Document.Dirty ? " •" : "")}";
     }
+    private void Cancel_Click(object sender, RoutedEventArgs e) => session.CancelCurrent();
+    public bool ConfirmDiscard() => !(session.Document.Dirty || session.Document.RemovedPages.Count > 0) || MessageBox.Show(this,
+        Text.Get("ConfirmDiscard"), "Scan Studio", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
 
-    private void Cancel_Click(object sender, RoutedEventArgs e) { userCanceled = true; operation?.Cancel(); }
-
-    private bool ConfirmDiscard() => !dirty || MessageBox.Show(this,
-        Text.Get("ConfirmDiscard"), "Scan Studio",
-        MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
-
-    private void Window_Closing(object? sender, CancelEventArgs e)
+    private async void Window_Closing(object? sender, CancelEventArgs e)
     {
-        if (operation is not null)
-        {
-            e.Cancel = true;
-            StatusText.Text = Text.Get("FinishOperationFirst");
-            return;
-        }
-        if (!ConfirmDiscard()) { e.Cancel = true; return; }
+        if (HideOnClose && !AllowExit) { e.Cancel = true; Hide(); return; }
+        if (session.Busy) { e.Cancel = true; StatusText.Text = Text.Get("FinishOperationFirst"); return; }
+        if (!AllowExit && !ConfirmDiscard()) { e.Cancel = true; return; }
         closing = true;
-        connectionTimer.Stop();
-        correctionTimer.Stop();
-        CancelOcrPreview();
-        _ = ocrService.DisposeAsync();
-        pendingCorrections.Clear();
-        connectionCancellation?.Cancel();
-        http.Dispose();
+        connectionTimer.Stop(); correctionTimer.Stop(); CancelOcrPreview(); pendingCorrections.Clear();
+        session.Changed -= SessionChanged;
+        if (Application.Current is App app) app.McpChanged -= McpChanged;
+        if (ownsSession) await session.DisposeAsync();
     }
 }

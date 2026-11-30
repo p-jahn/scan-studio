@@ -4,14 +4,14 @@ Scan Studio's original code is licensed under [0BSD](LICENSE). Dependencies are 
 
 | Component | Version | License and upstream source |
 | --- | --- | --- |
+| ModelContextProtocol / Core / AspNetCore | 2.4.0 | [Apache-2.0](https://github.com/modelcontextprotocol/csharp-sdk/blob/main/LICENSE) |
+| Microsoft.Extensions.AI.Abstractions | 10.11.0 | [MIT](https://www.nuget.org/packages/Microsoft.Extensions.AI.Abstractions/10.11.0) |
 | PDFsharp | 6.2.4 | [MIT](https://github.com/empira/PDFsharp/blob/9c3863a71b12067ff36e68a92c1a1f260114e2d1/LICENSE); includes BigGustave under the Unlicense |
 | Zeroconf | 3.7.16 | [MIT](https://github.com/novotnyllc/Zeroconf/blob/bd4bd55e044a9aa4b8656741214c989a5ee50ded/LICENSE.txt) |
 | RapidOcrNet | 4.2.0 | [Apache-2.0 and notices](https://github.com/BobLd/RapidOcrNet/tree/708cae2fcb88720e1d891a81b5ee3e8b2bcc139e); includes MIT-licensed PContour code |
 | Clipper2 | 2.0.0 | [BSL-1.0](https://www.nuget.org/packages/Clipper2/2.0.0) |
 | Microsoft.ML.OnnxRuntime / Managed | 1.29.0 | [MIT and native third-party terms](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.29.0), including MPL-2.0-covered components |
 | SkiaSharp and native assets | 3.119.1 | [MIT and native third-party terms](https://www.nuget.org/packages/SkiaSharp.NativeAssets.Win32/3.119.1) |
-| Microsoft.Extensions.DependencyInjection.Abstractions | 8.0.2 | [MIT and third-party notices](https://www.nuget.org/packages/Microsoft.Extensions.DependencyInjection.Abstractions/8.0.2) |
-| Microsoft.Extensions.Logging.Abstractions | 8.0.3 | [MIT and third-party notices](https://www.nuget.org/packages/Microsoft.Extensions.Logging.Abstractions/8.0.3) |
 | System.Numerics.Tensors | 9.0.0 | [MIT and third-party notices](https://www.nuget.org/packages/System.Numerics.Tensors/9.0.0) |
 | System.Reactive | 5.0.0 | [MIT](https://github.com/dotnet/reactive/blob/103c252a0ec94eac753f353131ad95cc0be1b390/LICENSE) |
 

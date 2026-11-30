@@ -44,7 +44,7 @@ internal static class OcrSmoke
         var pages = (ObservableCollection<ScanPage>)Control<ListBox>("PageList").ItemsSource;
         var first = CreatePage();
         first.Number = 1;
-        pages.Add(first);
+        window.Session.Document.Add(first);
         Control<ListBox>("PageList").SelectedIndex = 0;
         Check(Control<CheckBox>("OcrEnabled").IsChecked == true && Control<ComboBox>("OcrEngineBox").SelectedIndex == 0, "Windows OCR enabled by default, even with offline printer");
         await Until(() => first.Ocr is not null);
@@ -93,7 +93,7 @@ internal static class OcrSmoke
 
         var second = CreatePage();
         second.Number = 2;
-        pages.Add(second);
+        window.Session.Document.Add(second);
         Control<ListBox>("PageList").SelectedIndex = 1;
         Check(Control<ComboBox>("OcrEngineBox").SelectedIndex == 0, "Each new page defaults to Windows, independently of previous page");
         Control<ComboBox>("OcrLanguageBox").SelectedIndex = 1;
@@ -161,7 +161,7 @@ internal static class OcrSmoke
             "Windows PDF renderer: OCR adds no visible pixels to either page, including rotated/corrected page");
     }
 
-    private static ScanPage CreatePage()
+    internal static ScanPage CreatePage()
     {
         var visual = new DrawingVisual();
         using (var drawing = visual.RenderOpen())

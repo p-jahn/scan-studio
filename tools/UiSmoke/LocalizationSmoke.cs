@@ -50,7 +50,7 @@ internal static class LocalizationSmoke
         var pages = (ObservableCollection<ScanPage>)list.ItemsSource;
         var page = CreatePage();
         page.Number = 1;
-        pages.Add(page);
+        window.Session.Document.Add(page);
         list.SelectedIndex = 0;
         Check(page.ColorMode == "RGB24" && page.ColorModeLabel == (german ? "Farbe" : "Color"), "Scanner color identity stays language-independent");
         Check(Control<Slider>(window, "SaturationSlider").IsEnabled, "Color correction stays enabled in either language");
@@ -93,6 +93,7 @@ internal static class LocalizationSmoke
         Capture(picker, "picker-validation-light.png");
         picker.Close();
         Click(window, "DeleteButton");
+        window.Session.NewDocument(true);
         window.Close();
         Check(app.Windows.Count == 0, "Localization check leaves no windows open");
     }

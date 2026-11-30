@@ -38,8 +38,12 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        if (args.Length is < 2 or > 3 || args[0] is not ("--scan" or "--connection" or "--corrections" or "--localization" or "--ocr") ||
-            (args[0] == "--localization" ? args.Length != 3 : args.Length != 2)) Environment.Exit(2);
+        if (args.Length == 3 && args[0] == "--app-stdio" && args[2] == "--mcp-stdio")
+        {
+            var bridge = new App(args[1]); bridge.InitializeComponent(); bridge.Run(); return;
+        }
+        if (args.Length is < 2 or > 3 || args[0] is not ("--scan" or "--connection" or "--corrections" or "--localization" or "--ocr" or "--mcp" or "--mcp-real") ||
+            (args[0] is "--localization" or "--mcp" or "--mcp-real" ? args.Length != 3 : args.Length != 2)) Environment.Exit(2);
         output = Path.GetFullPath(args[1]);
         Directory.CreateDirectory(output);
         var desktop = new StringBuilder(256);
@@ -52,6 +56,11 @@ internal static class Program
         // Offscreen HWND/popup capture can crash in amdxx64.dll on this runner at process teardown.
         // Keep this test host on software rendering; do not change the real app's graphics settings.
         RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        if (args[0] is "--mcp" or "--mcp-real")
+        {
+            McpSmoke.RunApplication(output, args[0] == "--mcp-real");
+            return;
+        }
         // Test-only simulation of a Windows display language; never changes Windows settings.
         if (args[0] == "--localization") CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(args[2]);
         var app = new App();
@@ -75,7 +84,7 @@ internal static class Program
             app.Run();
             return;
         }
-        app.InitializeComponent();
+        ConnectionSmoke.Initialize(app);
         app.StartupUri = new Uri("pack://application:,,,/ScanStudio;component/MainWindow.xaml");
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         timer.Tick += async (_, _) =>

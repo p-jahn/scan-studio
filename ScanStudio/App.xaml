@@ -1,7 +1,7 @@
 <Application x:Class="ScanStudio.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             StartupUri="MainWindow.xaml" ThemeMode="System">
+             Startup="Application_Startup" ShutdownMode="OnExplicitShutdown" ThemeMode="System">
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>

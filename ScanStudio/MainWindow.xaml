@@ -99,6 +99,7 @@
                         </StackPanel>
                     </Grid>
                     <Border Grid.Column="2" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1,0,0,0" Padding="14,8,0,0">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                         <DockPanel>
                             <StackPanel x:Name="OcrPanel" DockPanel.Dock="Top" Margin="0,0,0,14">
                                 <CheckBox x:Name="OcrEnabled" IsChecked="True" Checked="OcrEnabled_Changed" Unchecked="OcrEnabled_Changed" Margin="0,0,0,10">
@@ -121,6 +122,21 @@
                                     <Button x:Name="MoveDownButton" Grid.Column="1" Content="↓" ToolTip="{local:Text MoveDown}" AutomationProperties.Name="{local:Text MoveDown}" Click="MoveDown_Click" Margin="0,0,4,0" />
                                     <Button x:Name="DeleteButton" Grid.Column="2" Content="{local:Text Delete}" Click="Delete_Click" />
                                 </Grid>
+                                <Expander x:Name="RemovedPagesExpander" Header="{local:Text RemovedPages}" Margin="0,0,0,10">
+                                    <StackPanel Margin="0,8,0,0">
+                                        <ListBox x:Name="RemovedPageList" MaxHeight="150" SelectionChanged="RemovedPageList_SelectionChanged" AutomationProperties.Name="{local:Text RemovedPages}">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Image Source="{Binding DisplayPreview}" Width="25" Height="34" Margin="0,0,8,0" Stretch="Uniform" />
+                                                        <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <Button x:Name="RestoreButton" Content="{local:Text RestorePage}" Click="Restore_Click" Margin="0,6,0,0" />
+                                    </StackPanel>
+                                </Expander>
                                 <Button x:Name="ClearButton" Content="{local:Text NewDocument}" Click="Clear_Click" />
                             </StackPanel>
                             <ListBox x:Name="PageList" SelectionChanged="PageList_SelectionChanged" BorderThickness="0" Background="Transparent" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
@@ -139,6 +155,7 @@
                                 </ListBox.ItemTemplate>
                             </ListBox>
                         </DockPanel>
+                        </ScrollViewer>
                     </Border>
                     <Border Grid.Row="1" Grid.ColumnSpan="3" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,14,0,0">
                         <DockPanel>
@@ -168,6 +185,23 @@
                         <TextBlock x:Name="CapabilitiesText" Text="{local:Text NotQueried}" Margin="0,4,0,20" TextWrapping="Wrap" />
                         <Button x:Name="RefreshButton" Content="{local:Text RefreshStatus}" Click="Refresh_Click" HorizontalAlignment="Left" />
                         <TextBlock Text="{local:Text ReadOnlyDiagnostics}" Style="{StaticResource SecondaryText}" Margin="0,20,0,0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="{local:Text AutomationTab}" x:Name="AutomationTab">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="0,20,0,0" MaxWidth="740" HorizontalAlignment="Left">
+                        <TextBlock Text="{local:Text AutomationTab}" FontSize="20" Margin="0,0,0,18" />
+                        <TextBlock Text="{local:Text BackgroundHint}" TextWrapping="Wrap" Margin="0,0,0,26" />
+                        <CheckBox x:Name="McpEnabledCheck" Checked="McpEnabled_Changed" Unchecked="McpEnabled_Changed" Margin="0,0,0,12">
+                            <TextBlock Text="{local:Text McpEnabled}" TextWrapping="Wrap" />
+                        </CheckBox>
+                        <TextBlock Text="{local:Text McpPrivacy}" Style="{StaticResource SecondaryText}" Margin="0,0,0,18" />
+                        <TextBlock x:Name="McpStatusText" Text="{local:Text McpStopped}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,20" />
+                        <ComboBox x:Name="McpTransportBox" SelectedIndex="0" Width="280" HorizontalAlignment="Left" Margin="0,0,0,10" AutomationProperties.Name="MCP transport">
+                            <ComboBoxItem Content="Streamable HTTP" /><ComboBoxItem Content="Standard input/output (stdio)" />
+                        </ComboBox>
+                        <Button x:Name="McpCopyButton" Content="{local:Text McpCopy}" Click="McpCopy_Click" HorizontalAlignment="Left" IsEnabled="False" />
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

@@ -142,4 +142,19 @@ Dieses Gerät wird alle 3 Sekunden im Hintergrund geprüft. Keine automatische G
   <data name="OcrNotReady" xml:space="preserve"><value>Vor dem Speichern eines OCR-PDFs alle Seiten erkennen lassen.</value></data>
   <data name="OcrSavingPage" xml:space="preserve"><value>Texterkennung · Seite {0} von {1} …</value></data>
   <data name="PdfOcrHint" xml:space="preserve"><value>In der angezeigten Reihenfolge · mit markierbarem Text</value></data>
+  <data name="RemovedPages" xml:space="preserve"><value>Entfernte Seiten</value></data>
+  <data name="RemovedPagesCount" xml:space="preserve"><value>Entfernte Seiten ({0})</value></data>
+  <data name="RestorePage" xml:space="preserve"><value>Seite wiederherstellen</value></data>
+  <data name="AutomationTab" xml:space="preserve"><value>Hintergrund &amp; MCP</value></data>
+  <data name="BackgroundHint" xml:space="preserve"><value>Ein Klick auf das Tray-Symbol öffnet Scan Studio. Über dessen Rechtsklick-Menü lässt sich die App beenden. Seiten bleiben bis zum Beenden im Speicher; entfernte Seiten sind bis zum Speichern oder Ersetzen des Dokuments wiederherstellbar.</value></data>
+  <data name="McpEnabled" xml:space="preserve"><value>Lokalen MCP-Clients Zugriff auf Scan Studio erlauben</value></data>
+  <data name="McpPrivacy" xml:space="preserve"><value>Autorisierte Clients können Scans und OCR-Text lesen, neue Seiten scannen, Seiten bearbeiten und PDFs exportieren. Ein Client kann Inhalte an seinen KI-Anbieter senden. Nur für vertrauenswürdige Clients aktivieren. Es wird kein LAN- oder Internetzugriff geöffnet.</value></data>
+  <data name="McpCopy" xml:space="preserve"><value>Verbindungskonfiguration kopieren</value></data>
+  <data name="McpStopped" xml:space="preserve"><value>MCP ist ausgeschaltet.</value></data>
+  <data name="McpRunning" xml:space="preserve"><value>MCP ist lokal unter {0} verfügbar.</value></data>
+  <data name="McpCopied" xml:space="preserve"><value>Verbindungskonfiguration kopiert. Sie enthält dein privates Zugriffstoken.</value></data>
+  <data name="McpFailed" xml:space="preserve"><value>MCP konnte nicht starten: {0}</value></data>
+  <data name="OpenApp" xml:space="preserve"><value>Scan Studio öffnen</value></data>
+  <data name="QuitApp" xml:space="preserve"><value>Beenden</value></data>
+  <data name="QuitBusy" xml:space="preserve"><value>Laufenden Vorgang abbrechen und beenden? Ungespeicherte Seiten gehen verloren.</value></data>
 </root>

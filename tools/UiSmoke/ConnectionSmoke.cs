@@ -138,6 +138,7 @@ internal static class ConnectionSmoke
         Check((int)Control<ComboBox>(window, "DpiBox").SelectedItem == 200 &&
             (string)Control<ComboBox>(window, "ColorBox").SelectedValue == "Grayscale8", "Reconnect preserves resolution and color mode");
         Click(window, "DeleteButton");
+        window.Session.NewDocument(true);
         window.Close();
         var afterClose = server.CapabilityRequests.Count;
         await Task.Delay(3500);
@@ -157,7 +158,7 @@ internal static class ConnectionSmoke
         encoder.Save(file);
     }
 
-    private sealed class DeviceServer : IDisposable
+    internal sealed class DeviceServer : IDisposable
     {
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource stop = new();

@@ -7,6 +7,7 @@ namespace ScanStudio;
 
 public sealed class ScanPage : INotifyPropertyChanged
 {
+    public string Id { get; } = Guid.NewGuid().ToString("N");
     public required byte[] Jpeg { get; init; }
     public required BitmapSource Preview { get; init; }
     public required int PixelWidth { get; init; }
@@ -17,6 +18,7 @@ public sealed class ScanPage : INotifyPropertyChanged
     private int rotation;
     private ImageAdjustments adjustments;
     private BitmapSource? correctedPreview;
+    private ImageAdjustments? previewAdjustments;
     private OcrBackend ocrBackend;
     private string ocrLanguage = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "de" ? "de-DE" : "en-US";
     public OcrBackend OcrBackend
@@ -49,6 +51,7 @@ public sealed class ScanPage : INotifyPropertyChanged
         }
     }
     public BitmapSource DisplayPreview => Adjustments == default ? Preview : correctedPreview ?? Preview;
+    public bool NeedsPreviewRefresh => Adjustments != default && previewAdjustments != Adjustments;
     public int Number { get => number; set { number = value; Changed(); Changed(nameof(Label)); } }
     public int Rotation { get => rotation; set { rotation = value; Changed(); Changed(nameof(Detail)); } }
     public string ColorModeLabel => Text.Get(ColorMode == "RGB24" ? "Color" : "Grayscale");
@@ -63,6 +66,7 @@ public sealed class ScanPage : INotifyPropertyChanged
         var image = await Task.Run(() => settings.Apply(Preview));
         if (Adjustments != settings) return;
         correctedPreview = image;
+        previewAdjustments = settings;
         Changed(nameof(DisplayPreview));
     }
 

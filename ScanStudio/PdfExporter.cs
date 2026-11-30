@@ -8,10 +8,11 @@ public static class PdfExporter
 {
     static PdfExporter() => PdfSharp.Fonts.GlobalFontSettings.UseWindowsFontsUnderWindows = true;
 
-    public static void Save(IReadOnlyList<ScanPage> pages, string path, bool includeOcr = false)
+    public static int Save(IReadOnlyList<ScanPage> pages, string path, bool includeOcr = false, bool overwrite = true)
     {
         if (pages.Count == 0) throw new ArgumentException(Text.Get("EmptyPdf"));
         if (includeOcr && pages.Any(page => page.Ocr is null)) throw new InvalidOperationException(Text.Get("OcrNotReady"));
+        var embeddedWordCount = 0;
         var temporaryPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, $".scan-studio-{Guid.NewGuid():N}.tmp");
         try
         {
@@ -52,12 +53,14 @@ public static class PdfExporter
                             graphics.ScaleTransform(word.Bounds.Width * scale / size.Width, word.Bounds.Height * scale / size.Height);
                             graphics.DrawString(word.Text, font, invisible, new XRect(0, 0, size.Width, size.Height), XStringFormats.TopLeft);
                             graphics.Restore(state);
+                            embeddedWordCount++;
                         }
                     }
                 }
                 document.Save(temporaryPath);
             }
-            File.Move(temporaryPath, path, overwrite: true);
+            File.Move(temporaryPath, path, overwrite);
+            return embeddedWordCount;
         }
         finally
         {

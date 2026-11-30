@@ -142,4 +142,19 @@ This device is checked in the background every 3 seconds. No automatic device se
   <data name="OcrNotReady" xml:space="preserve"><value>Recognize text on all pages before saving an OCR PDF.</value></data>
   <data name="OcrSavingPage" xml:space="preserve"><value>Recognizing text · page {0} of {1} …</value></data>
   <data name="PdfOcrHint" xml:space="preserve"><value>In the displayed order · with selectable text</value></data>
+  <data name="RemovedPages" xml:space="preserve"><value>Removed pages</value></data>
+  <data name="RemovedPagesCount" xml:space="preserve"><value>Removed pages ({0})</value></data>
+  <data name="RestorePage" xml:space="preserve"><value>Restore page</value></data>
+  <data name="AutomationTab" xml:space="preserve"><value>Background &amp; MCP</value></data>
+  <data name="BackgroundHint" xml:space="preserve"><value>Click the tray icon to open Scan Studio. Use its right-click menu to quit. Pages stay in memory until you quit; removed pages can be restored until the document is saved or replaced.</value></data>
+  <data name="McpEnabled" xml:space="preserve"><value>Allow local MCP clients to access Scan Studio</value></data>
+  <data name="McpPrivacy" xml:space="preserve"><value>Authorized clients can read your scans and OCR text, scan new pages, edit pages, and export PDFs. A client may send content to its AI provider. Only enable this for clients you trust. No LAN or Internet access is opened.</value></data>
+  <data name="McpCopy" xml:space="preserve"><value>Copy connection configuration</value></data>
+  <data name="McpStopped" xml:space="preserve"><value>MCP is off.</value></data>
+  <data name="McpRunning" xml:space="preserve"><value>MCP is available locally at {0}</value></data>
+  <data name="McpCopied" xml:space="preserve"><value>Connection configuration copied. It contains your private access token.</value></data>
+  <data name="McpFailed" xml:space="preserve"><value>MCP could not start: {0}</value></data>
+  <data name="OpenApp" xml:space="preserve"><value>Open Scan Studio</value></data>
+  <data name="QuitApp" xml:space="preserve"><value>Quit</value></data>
+  <data name="QuitBusy" xml:space="preserve"><value>Cancel the running operation and quit? Unsaved pages will be lost.</value></data>
 </root>
