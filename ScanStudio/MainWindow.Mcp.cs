@@ -10,6 +10,7 @@ public partial class MainWindow
     {
         if (Application.Current is not App app) return;
         syncingMcp = true;
+        McpEnabledCheck.IsEnabled = !app.McpInitializing;
         McpEnabledCheck.IsChecked = app.McpSettings.Enabled;
         McpStatusText.Text = app.McpStatus;
         McpCopyButton.IsEnabled = app.McpRunning;

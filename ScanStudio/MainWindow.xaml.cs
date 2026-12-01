@@ -53,7 +53,7 @@ public partial class MainWindow : Window
     {
         if (ownsSession) connectionTimer.Start();
         if (session.Device is null) await ChooseDeviceAsync(firstStart: true);
-        else await session.CheckConnectionAsync();
+        else if (ownsSession) await session.CheckConnectionAsync();
     }
 
     private void SessionChanged(object? sender, EventArgs e) => RenderSession();

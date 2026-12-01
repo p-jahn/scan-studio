@@ -15,9 +15,11 @@ public partial class App : Application
     public LocalMcpSettings McpSettings { get; private set; } = new();
     public string McpStatus { get; private set; } = Text.Get("McpStopped");
     public bool McpRunning => mcpHost is not null;
+    public bool McpInitializing { get; private set; } = true;
     public event EventHandler? McpChanged;
     private readonly DispatcherTimer poll = new() { Interval = TimeSpan.FromSeconds(3) };
     private IAsyncDisposable? mcpHost;
+    private Task backgroundStartup = Task.CompletedTask;
     private TrayIcon? tray;
     private Mutex? instance;
     private EventWaitHandle? openSignal;
@@ -49,19 +51,28 @@ public partial class App : Application
         Session = new ScanSession(ProfileDirectory);
         var window = new MainWindow(Session) { HideOnClose = true };
         MainWindow = window;
-        tray = new TrayIcon(OpenWindow, async () => await QuitAsync());
         openWait = ThreadPool.RegisterWaitForSingleObject(openSignal, (_, _) => Dispatcher.BeginInvoke(OpenWindow), null, Timeout.Infinite, false);
-        poll.Tick += async (_, _) => await Session.CheckConnectionAsync();
+        backgroundStartup = InitializeBackgroundAsync();
+        if (!e.Args.Contains("--background")) OpenWindow();
+    }
+
+    private async Task InitializeBackgroundAsync()
+    {
+        // Paint first; tray setup, the initial device probe and MCP are not needed for the first frame.
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if (quitting) return;
+        tray = new TrayIcon(OpenWindow, async () => await QuitAsync());
+        poll.Tick += async (_, _) => await Session!.CheckConnectionAsync();
         poll.Start();
-        _ = Session.CheckConnectionAsync();
+        _ = Session!.CheckConnectionAsync();
         try
         {
             McpSettings = await LocalMcpServer.LoadSettingsAsync(ProfileDirectory);
             if (McpSettings.Enabled) await SetMcpEnabledAsync(true);
         }
         catch (Exception error) { McpStatus = Text.Get("McpFailed", error.Message); }
+        McpInitializing = false;
         McpChanged?.Invoke(this, EventArgs.Empty);
-        if (!e.Args.Contains("--background")) OpenWindow();
     }
 
     public void OpenWindow()
@@ -80,7 +91,7 @@ public partial class App : Application
         try
         {
             await LocalMcpServer.SaveSettingsAsync(ProfileDirectory, McpSettings);
-            if (enabled) mcpHost = await LocalMcpServer.StartAsync(McpSettings, new McpTools(Session, Dispatcher).CreateTools());
+            if (enabled) mcpHost = await Task.Run(() => LocalMcpServer.StartAsync(McpSettings, new McpTools(Session, Dispatcher).CreateTools()));
             McpStatus = enabled ? Text.Get("McpRunning", $"http://127.0.0.1:{McpSettings.Port}/mcp") : Text.Get("McpStopped");
         }
         catch (Exception error)
@@ -111,6 +122,7 @@ public partial class App : Application
         else if (!window.ConfirmDiscard()) return;
         quitting = true;
         poll.Stop();
+        await backgroundStartup;
         // Stop accepting commands before cancelling work and releasing the shared session.
         if (mcpHost is not null) { await mcpHost.DisposeAsync(); mcpHost = null; }
         await Session.DisposeAsync();
