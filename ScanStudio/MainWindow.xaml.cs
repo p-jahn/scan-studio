@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Net.Http;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -14,6 +15,9 @@ public partial class MainWindow : Window
 {
     private readonly ScanSession session;
     private readonly bool ownsSession;
+    private readonly string? windowSettingsPath;
+    private bool maximized;
+    private sealed record WindowSize(double Width, double Height, bool Maximized);
     private ObservableCollection<ScanPage> pages => session.Document.Pages;
     private readonly DispatcherTimer connectionTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer correctionTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
@@ -30,12 +34,15 @@ public partial class MainWindow : Window
     public ScanSession Session => session;
 
     public MainWindow() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScanStudio")) { }
-    public MainWindow(string settingsDirectory) : this(new ScanSession(settingsDirectory), true) { }
-    public MainWindow(ScanSession session, bool ownsSession = false)
+    public MainWindow(string settingsDirectory) : this(new ScanSession(settingsDirectory), true, settingsDirectory) { }
+    public MainWindow(ScanSession session, bool ownsSession = false, string? settingsDirectory = null)
     {
         this.session = session;
         this.ownsSession = ownsSession;
+        windowSettingsPath = settingsDirectory is null ? null : Path.Combine(settingsDirectory, "window.json");
         InitializeComponent();
+        RestoreWindowSize();
+        StateChanged += (_, _) => { if (WindowState != WindowState.Minimized) maximized = WindowState == WindowState.Maximized; };
         PageList.ItemsSource = pages;
         RemovedPageList.ItemsSource = session.Document.RemovedPages;
         connectionTimer.Tick += async (_, _) => await session.CheckConnectionAsync();
@@ -47,6 +54,41 @@ public partial class MainWindow : Window
         if (Application.Current is App app) app.McpChanged += McpChanged;
         RenderMcp();
         RenderSession();
+    }
+
+    private void RestoreWindowSize()
+    {
+        if (windowSettingsPath is null) return;
+        try
+        {
+            var size = JsonSerializer.Deserialize<WindowSize>(File.ReadAllText(windowSettingsPath));
+            if (size is null || !double.IsFinite(size.Width) || !double.IsFinite(size.Height) || size.Width <= 0 || size.Height <= 0) return;
+            var workArea = SystemParameters.WorkArea;
+            Width = Math.Clamp(size.Width, MinWidth, Math.Max(MinWidth, workArea.Width));
+            Height = Math.Clamp(size.Height, MinHeight, Math.Max(MinHeight, workArea.Height));
+            maximized = size.Maximized;
+            if (maximized) WindowState = WindowState.Maximized;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+    }
+
+    private void SaveWindowSize()
+    {
+        // An unshown --background window must not replace the user's last visible size.
+        if (windowSettingsPath is null || !IsLoaded) return;
+        var size = WindowState == WindowState.Normal ? new Size(ActualWidth, ActualHeight) : RestoreBounds.Size;
+        var temporary = windowSettingsPath + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(windowSettingsPath)!);
+            try
+            {
+                File.WriteAllText(temporary, JsonSerializer.Serialize(new WindowSize(size.Width, size.Height, maximized)));
+                File.Move(temporary, windowSettingsPath, overwrite: true);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -300,9 +342,10 @@ public partial class MainWindow : Window
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
     {
-        if (HideOnClose && !AllowExit) { e.Cancel = true; Hide(); return; }
+        if (HideOnClose && !AllowExit) { SaveWindowSize(); e.Cancel = true; Hide(); return; }
         if (session.Busy) { e.Cancel = true; StatusText.Text = Text.Get("FinishOperationFirst"); return; }
         if (!AllowExit && !ConfirmDiscard()) { e.Cancel = true; return; }
+        SaveWindowSize();
         closing = true;
         connectionTimer.Stop(); correctionTimer.Stop(); CancelOcrPreview(); pendingCorrections.Clear();
         session.Changed -= SessionChanged;

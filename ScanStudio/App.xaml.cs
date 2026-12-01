@@ -49,7 +49,7 @@ public partial class App : Application
         openSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\ScanStudio-Open-" + identity);
         if (!first) { openSignal.Set(); Shutdown(); return; }
         Session = new ScanSession(ProfileDirectory);
-        var window = new MainWindow(Session) { HideOnClose = true };
+        var window = new MainWindow(Session, settingsDirectory: ProfileDirectory) { HideOnClose = true };
         MainWindow = window;
         openWait = ThreadPool.RegisterWaitForSingleObject(openSignal, (_, _) => Dispatcher.BeginInvoke(OpenWindow), null, Timeout.Infinite, false);
         backgroundStartup = InitializeBackgroundAsync();
