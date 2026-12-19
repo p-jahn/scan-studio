@@ -7,3 +7,5 @@ dist/
 /.amp/in/
 # Real scanned documents stay local and must not be committed.
 /fixtures/local/
+.agents/hooks.json
+.amp/plugins/entire.ts
