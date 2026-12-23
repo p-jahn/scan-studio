@@ -19,17 +19,21 @@ priv fn is_hex_byte(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
-pub fn generate_bearer_token() -> str needs { std.sys.Random } {
-    let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => [] }
+pub fn generate_bearer_token() -> str needs { std.sys.Random } fails { McpSettingsError } {
+    let raw = try { std.sys.Random.bytes(32u64)? } catch {
+        _ => fail McpSettingsError { message: "Failed to generate cryptographically secure MCP bearer token." }
+    }
     if raw.len() != 32u64 {
-        return "0000000000000000000000000000000000000000000000000000000000000000"
+        fail McpSettingsError { message: "Failed to generate cryptographically secure MCP bearer token." }
     }
     let out = std.bytes.Bytes.with_capacity(64u64)
     for b in raw {
         out.push_byte(hex_char(b / 16u8))
         out.push_byte(hex_char(b % 16u8))
     }
-    try { out.to_str()? } catch { _ => "0000000000000000000000000000000000000000000000000000000000000000" }
+    try { out.to_str()? } catch {
+        _ => fail McpSettingsError { message: "Failed to encode MCP bearer token." }
+    }
 }
 
 pub fn validate_mcp_settings(s: LocalMcpSettings) fails { McpSettingsError } {
@@ -49,7 +53,7 @@ pub fn validate_mcp_settings(s: LocalMcpSettings) fails { McpSettingsError } {
 pub fn load_mcp_settings(profile_dir: str) -> LocalMcpSettings needs { std.sys.Fs, std.sys.Random } fails { McpSettingsError } {
     let path = std.path.join(profile_dir, "local-mcp.json")
     if !(std.sys.Fs.exists(path) ?? false) {
-        return LocalMcpSettings { enabled: false, port: 52743u16, bearer_token: generate_bearer_token() }
+        return LocalMcpSettings { enabled: false, port: 52743u16, bearer_token: generate_bearer_token()? }
     }
     let raw = try { std.sys.Fs.read_text(path)? } catch {
         _ => fail McpSettingsError { message: "Failed to read local-mcp.json." }

@@ -85,11 +85,21 @@ static int load_dict(const wchar_t *path, char ***out_dict, size_t *out_len) {
         if (cnt == cap) {
             cap *= 2;
             char **nl = (char **)realloc(lines, cap * sizeof(char *));
-            if (!nl) { free(buf); free(lines); return -1; }
+            if (!nl) {
+                for (size_t k = 0; k < cnt; k++) free(lines[k]);
+                free(lines);
+                free(buf);
+                return -1;
+            }
             lines = nl;
         }
         char *copy = (char *)malloc(len + 1);
-        if (!copy) { free(buf); free(lines); return -1; }
+        if (!copy) {
+            for (size_t k = 0; k < cnt; k++) free(lines[k]);
+            free(lines);
+            free(buf);
+            return -1;
+        }
         memcpy(copy, start, len);
         copy[len] = '\0';
         lines[cnt++] = copy;
@@ -108,13 +118,13 @@ static int ensure_paddle_init(const wchar_t *dir) {
     wchar_t cls_path[MAX_PATH * 2];
     wchar_t rec_path[MAX_PATH * 2];
     wchar_t dict_path[MAX_PATH * 2];
-    _snwprintf(dll_path,  MAX_PATH * 2 - 1, L"%s\\onnxruntime.dll", dir);
-    _snwprintf(det_path,  MAX_PATH * 2 - 1, L"%s\\ch_PP-OCRv5_mobile_det.onnx", dir);
-    _snwprintf(cls_path,  MAX_PATH * 2 - 1, L"%s\\ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", dir);
-    _snwprintf(rec_path,  MAX_PATH * 2 - 1, L"%s\\latin_PP-OCRv5_rec_mobile_infer.onnx", dir);
-    _snwprintf(dict_path, MAX_PATH * 2 - 1, L"%s\\ppocrv5_latin_dict.txt", dir);
+    _snwprintf(dll_path,  MAX_PATH * 2 - 1, L"%s\\onnxruntime.dll", dir); dll_path[MAX_PATH * 2 - 1] = L'\0';
+    _snwprintf(det_path,  MAX_PATH * 2 - 1, L"%s\\ch_PP-OCRv5_mobile_det.onnx", dir); det_path[MAX_PATH * 2 - 1] = L'\0';
+    _snwprintf(cls_path,  MAX_PATH * 2 - 1, L"%s\\ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", dir); cls_path[MAX_PATH * 2 - 1] = L'\0';
+    _snwprintf(rec_path,  MAX_PATH * 2 - 1, L"%s\\latin_PP-OCRv5_rec_mobile_infer.onnx", dir); rec_path[MAX_PATH * 2 - 1] = L'\0';
+    _snwprintf(dict_path, MAX_PATH * 2 - 1, L"%s\\ppocrv5_latin_dict.txt", dir); dict_path[MAX_PATH * 2 - 1] = L'\0';
 
-    HMODULE h_ort = LoadLibraryW(dll_path);
+    HMODULE h_ort = LoadLibraryExW(dll_path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h_ort) return -2; // Not installed / missing DLL
 
     PFN_OrtGetApiBase get_base = (PFN_OrtGetApiBase)GetProcAddress(h_ort, "OrtGetApiBase");
@@ -182,13 +192,43 @@ typedef struct {
     float x0, y0, x1, y1;
 } DetBox;
 
-static int cmp_box(const void *a, const void *b) {
+static int cmp_box_y(const void *a, const void *b) {
     const DetBox *ba = (const DetBox *)a;
     const DetBox *bb = (const DetBox *)b;
-    float dy = ba->y0 - bb->y0;
-    float lh = (ba->y1 - ba->y0);
-    if (fabsf(dy) > lh * 0.5f) return dy < 0 ? -1 : 1;
-    return ba->x0 < bb->x0 ? -1 : (ba->x0 > bb->x0 ? 1 : 0);
+    if (ba->y0 < bb->y0) return -1;
+    if (ba->y0 > bb->y0) return 1;
+    if (ba->x0 < bb->x0) return -1;
+    if (ba->x0 > bb->x0) return 1;
+    return 0;
+}
+
+static int cmp_box_x(const void *a, const void *b) {
+    const DetBox *ba = (const DetBox *)a;
+    const DetBox *bb = (const DetBox *)b;
+    if (ba->x0 < bb->x0) return -1;
+    if (ba->x0 > bb->x0) return 1;
+    if (ba->y0 < bb->y0) return -1;
+    if (ba->y0 > bb->y0) return 1;
+    return 0;
+}
+
+static void sort_boxes_reading_order(DetBox *boxes, size_t n) {
+    if (n <= 1) return;
+    qsort(boxes, n, sizeof(DetBox), cmp_box_y);
+    size_t i = 0;
+    while (i < n) {
+        float line_y0 = boxes[i].y0;
+        float line_h = boxes[i].y1 - boxes[i].y0;
+        if (line_h < 4.0f) line_h = 4.0f;
+        size_t j = i + 1;
+        while (j < n && (boxes[j].y0 - line_y0) <= line_h * 0.5f) {
+            j++;
+        }
+        if (j - i > 1) {
+            qsort(boxes + i, j - i, sizeof(DetBox), cmp_box_x);
+        }
+        i = j;
+    }
 }
 
 static void sample_bilinear_rgb(
@@ -360,7 +400,7 @@ int64_t scan_win_paddle_ocr_rgba(
     free(queue);
     api->ReleaseValue(det_out_tensor);
 
-    if (box_count > 1) qsort(boxes, box_count, sizeof(DetBox), cmp_box);
+    sort_boxes_reading_order(boxes, box_count);
 
     // ── Stage 2 & 3: Orientation + CTC Recognition per detected line ────────
     size_t out_pos = 0;
@@ -368,6 +408,10 @@ int64_t scan_win_paddle_ocr_rgba(
     const char *cls_out_names[1] = { g_paddle.cls_out };
     const char *rec_in_names[1]  = { g_paddle.rec_in };
     const char *rec_out_names[1] = { g_paddle.rec_out };
+    const uint32_t cls_h = 48, cls_w = 192;
+    const size_t cls_plane = (size_t)cls_h * cls_w;
+    float *cls_in = (float *)malloc(3 * cls_plane * sizeof(float));
+    if (!cls_in) { free(boxes); ReleaseSRWLockExclusive(&g_paddle_lock); return -1; }
 
     for (size_t bi = 0; bi < box_count; bi++) {
         DetBox bx = boxes[bi];
@@ -377,9 +421,6 @@ int64_t scan_win_paddle_ocr_rgba(
 
         // Stage 2: cls (48 x 192)
         int flip180 = 0;
-        const uint32_t cls_h = 48, cls_w = 192;
-        float cls_in[3 * 48 * 192];
-        size_t cls_plane = (size_t)cls_h * cls_w;
         uint32_t used_w = (uint32_t)ceilf((float)cls_h * cw / ch);
         if (used_w > cls_w) used_w = cls_w;
         if (used_w < 1) used_w = 1;
@@ -401,14 +442,15 @@ int64_t scan_win_paddle_ocr_rgba(
         }
         int64_t cls_shape[4] = {1, 3, 48, 192};
         OrtValue *cls_tensor = NULL, *cls_out = NULL;
-        st = api->CreateTensorWithDataAsOrtValue(g_paddle.mem_info, cls_in, sizeof(cls_in), cls_shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &cls_tensor);
+        st = api->CreateTensorWithDataAsOrtValue(g_paddle.mem_info, cls_in, 3 * cls_plane * sizeof(float), cls_shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &cls_tensor);
         if (!st) {
             st = api->Run(g_paddle.cls_sess, NULL, cls_in_names, (const OrtValue *const *)&cls_tensor, 1, cls_out_names, 1, &cls_out);
             api->ReleaseValue(cls_tensor);
             if (!st && cls_out) {
                 float *probs = NULL;
-                api->GetTensorMutableData(cls_out, (void **)&probs);
-                if (probs && probs[1] > probs[0] && probs[1] > 0.9f) flip180 = 1;
+                OrtStatus *st_p = api->GetTensorMutableData(cls_out, (void **)&probs);
+                if (!st_p && probs && probs[1] > probs[0] && probs[1] > 0.9f) flip180 = 1;
+                ort_check_release(api, st_p);
                 api->ReleaseValue(cls_out);
             } else {
                 ort_check_release(api, st);
@@ -451,15 +493,24 @@ int64_t scan_win_paddle_ocr_rgba(
         if (st || !rec_out) { ort_check_release(api, st); continue; }
 
         OrtTensorTypeAndShapeInfo *info = NULL;
-        api->GetTensorTypeAndShape(rec_out, &info);
         size_t ndims = 0;
-        api->GetDimensionsCount(info, &ndims);
         int64_t dims[4] = {0, 0, 0, 0};
-        if (ndims == 3) api->GetDimensions(info, dims, 3);
-        api->ReleaseTensorTypeAndShapeInfo(info);
+        OrtStatus *st_i = api->GetTensorTypeAndShape(rec_out, &info);
+        if (!st_i && info) {
+            OrtStatus *st_n = api->GetDimensionsCount(info, &ndims);
+            if (!st_n && ndims == 3) {
+                OrtStatus *st_d = api->GetDimensions(info, dims, 3);
+                if (st_d) { ndims = 0; ort_check_release(api, st_d); }
+            }
+            ort_check_release(api, st_n);
+            api->ReleaseTensorTypeAndShapeInfo(info);
+        } else {
+            ort_check_release(api, st_i);
+        }
 
         float *logits = NULL;
-        api->GetTensorMutableData(rec_out, (void **)&logits);
+        OrtStatus *st_l = api->GetTensorMutableData(rec_out, (void **)&logits);
+        if (st_l) { logits = NULL; ort_check_release(api, st_l); }
         if (ndims == 3 && dims[1] > 0 && dims[2] > 1 && logits) {
             int64_t T = dims[1];
             int64_t C = dims[2];
@@ -500,8 +551,8 @@ int64_t scan_win_paddle_ocr_rgba(
                         float tr = (float)(word_t1 + 1) + 0.6f;
                         if (tl < 0.0f) tl = 0.0f;
                         if (tr > (float)T) tr = (float)T;
-                        float wx0 = bx.x0 + (tl / (float)T) * cw;
-                        float wx1 = bx.x0 + (tr / (float)T) * cw;
+                        float wx0 = flip180 ? (bx.x1 - (tr / (float)T) * cw) : (bx.x0 + (tl / (float)T) * cw);
+                        float wx1 = flip180 ? (bx.x1 - (tl / (float)T) * cw) : (bx.x0 + (tr / (float)T) * cw);
                         if (wx1 <= wx0) wx1 = wx0 + 4.0f;
                         char line_out[640];
                         int rn = snprintf(line_out, sizeof(line_out), "%.1f\t%.1f\t%.1f\t%.1f\t%s\n",
@@ -531,6 +582,7 @@ int64_t scan_win_paddle_ocr_rgba(
         api->ReleaseValue(rec_out);
     }
 
+    free(cls_in);
     free(boxes);
     ReleaseSRWLockExclusive(&g_paddle_lock);
     return (int64_t)out_pos;

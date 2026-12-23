@@ -59,6 +59,9 @@ pub fn recognize_rgba_windows(
     language: str,
     adj: ImageAdjustments,
 ) -> PageOcr needs { WinPlatform } fails { OcrError } {
+    if src.w == 0u32 || src.h == 0u32 {
+        fail OcrError { message: "Empty image for OCR." }
+    }
     let longest = if src.w >= src.h { src.w } else { src.h }
     let work = if longest > 2600u32 {
         let scale = 2600.0 / longest.to_f64()
@@ -104,6 +107,9 @@ pub fn recognize_rgba_paddle(
     orig_h: u32,
     adj: ImageAdjustments,
 ) -> PageOcr needs { WinPlatform } fails { OcrError } {
+    if src.w == 0u32 || src.h == 0u32 {
+        fail OcrError { message: "Empty image for OCR." }
+    }
     let dir = paddle_install_dir(profile_dir)
     let dir_b = std.bytes.of_str(dir)
     let out: Vec<u8> = Vec.with_capacity<u8>(262_144u64)

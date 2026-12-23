@@ -1,18 +1,5 @@
 namespace scan_studio
 
-@derive(std.Json, Eq, Show)
-pub struct JobRecord {
-    pub id: str
-    pub kind: str
-    pub state: str
-    pub message: str
-    pub error: Option<str> = .None
-    pub progress_percent: Option<u32> = .None
-    pub result_json: Option<str> = .None
-    pub request_id: Option<str> = .None
-    pub signature: str = ""
-}
-
 pub struct ScanRequestCache {
     pub request_id: str
     pub result_json: str
@@ -34,10 +21,8 @@ pub struct SessionState {
     pub scan_started_ms: u64 = 0u64
     pub scan_expected_secs: Option<f64> = .None
     pub quick_preview: Option<ScanPage> = .None
-    pub jobs: Vec<JobRecord> = []
     pub scan_requests: Vec<ScanRequestCache> = []
     pub next_page_seq: u64 = 1u64
-    pub next_job_seq: u64 = 1u64
     pub next_doc_seq: u64 = 2u64
 }
 
@@ -56,12 +41,6 @@ pub fn session_new(profile_dir: str, export_dir: str, lang: Lang) -> SessionStat
 pub fn session_next_page_id(mut s: SessionState) -> str {
     let id = "page-${s.next_page_seq}"
     s.next_page_seq += 1u64
-    id
-}
-
-pub fn session_next_job_id(mut s: SessionState) -> str {
-    let id = "job-${s.next_job_seq}"
-    s.next_job_seq += 1u64
     id
 }
 
@@ -106,11 +85,12 @@ pub fn session_tick_progress(mut s: SessionState, now_ms: u64) {
 /// Probes the currently configured device (non-destructive) and updates capabilities/status.
 pub fn session_probe_device(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    force_status: bool = false,
 ) needs { http.Client, std.sys.Fs } {
     let target: Option<(PrinterDevice, Lang, bool)> = std.sync.Shared.with_mutex(shared, { s =>
         if s.busy { return .None }
         if s.device is .Some(d) {
-            .Some((d.clone(), s.lang, s.capabilities is .None))
+            .Some((d.clone(), s.lang, force_status || (s.capabilities is .None)))
         } else {
             .None
         }
@@ -180,6 +160,7 @@ pub fn session_run_scan(
         s.scan_started_ms = WinPlatform.monotonic_ms()
         s.scan_expected_secs = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings.dpi, settings.color_mode, settings.a4, settings.preview)
         s.message = if settings.preview { t(s.lang, "ScanningPreview") } else { "Scanning page at ${settings.dpi} DPI ..." }
+        std.sync.Shared.with_mutex(cancel, { mut f => f = false })
         .Ok((dev.address.clone(), caps.clone(), s.lang))
     })
     let (addr, caps, lang) = info_res?
@@ -305,29 +286,35 @@ pub fn session_export_pdf(
         }
     }
 
-    let inputs: Vec<PdfPageInput> = std.sync.Shared.with_mutex(shared, { s =>
-        let list: Vec<PdfPageInput> = []
+    let raw_pages: Vec<(Vec<u8>, ImageAdjustments, u32, u32, u32, u32, Vec<RecognizedWord>)> = std.sync.Shared.with_mutex(shared, { s =>
+        let list: Vec<(Vec<u8>, ImageAdjustments, u32, u32, u32, u32, Vec<RecognizedWord>)> = []
         for p in s.doc.pages {
             if p.removed { continue }
-            let jpg = try { export_page_jpeg(p.jpeg.view_of(), p.adjustments, 92u32)? } catch {
-                _ => p.jpeg.clone()
-            }
             let words: Vec<RecognizedWord> = if include_ocr && p.ocr is .Some(o) {
                 o.words.clone()
             } else {
                 []
             }
-            list.push(PdfPageInput {
-                jpeg: jpg
-                pixel_width: p.pixel_width
-                pixel_height: p.pixel_height
-                dpi: p.dpi
-                rotation: p.rotation
-                words: words
-            })
+            list.push((p.jpeg.clone(), p.adjustments, p.pixel_width, p.pixel_height, p.dpi, p.rotation, words))
         }
         list
     })
+
+    // Run full-resolution JPEG adjustment encoding outside the SessionState mutex so UI polling stays smooth.
+    let inputs: Vec<PdfPageInput> = []
+    for (raw_jpg, adj, pw, ph, dpi, rot, words) in raw_pages {
+        let jpg = try { export_page_jpeg(raw_jpg.view_of(), adj, 92u32)? } catch {
+            _ => raw_jpg.clone()
+        }
+        inputs.push(PdfPageInput {
+            jpeg: jpg
+            pixel_width: pw
+            pixel_height: ph
+            dpi: dpi
+            rotation: rot
+            words: words.clone()
+        })
+    }
 
     let page_count = inputs.len()
     let save_res = try save_pdf_file(path, "Scan Studio", inputs.view_of(), include_ocr, overwrite)
@@ -337,6 +324,7 @@ pub fn session_export_pdf(
                 doc_mark_saved(mut s.doc)
                 s.busy = false
                 s.busy_kind = ""
+                s.progress_percent = .None
                 s.message = "${page_count} page(s) saved: ${path}"
             })
             (page_count, words)
@@ -345,6 +333,7 @@ pub fn session_export_pdf(
             std.sync.Shared.with_mutex(shared, { mut s =>
                 s.busy = false
                 s.busy_kind = ""
+                s.progress_percent = .None
                 s.message = err.message.clone()
             })
             fail err

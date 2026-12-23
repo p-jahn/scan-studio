@@ -57,16 +57,32 @@ priv fn pdf_winansi_hex(s: str) -> str {
             cp.to_u8()
         } else if cp == 0x20ACu32 {
             0x80u8
-        } else if cp == 0x2013u32 {
-            0x96u8
-        } else if cp == 0x2014u32 {
-            0x97u8
+        } else if cp == 0x201Au32 {
+            0x82u8
+        } else if cp == 0x201Eu32 {
+            0x84u8
+        } else if cp == 0x2026u32 {
+            0x85u8
+        } else if cp == 0x0152u32 {
+            0x8Cu8
+        } else if cp == 0x2018u32 {
+            0x91u8
+        } else if cp == 0x2019u32 {
+            0x92u8
         } else if cp == 0x201Cu32 {
             0x93u8
         } else if cp == 0x201Du32 {
             0x94u8
-        } else if cp == 0x201Eu32 {
-            0x84u8
+        } else if cp == 0x2022u32 {
+            0x95u8
+        } else if cp == 0x2013u32 {
+            0x96u8
+        } else if cp == 0x2014u32 {
+            0x97u8
+        } else if cp == 0x2122u32 {
+            0x99u8
+        } else if cp == 0x0153u32 {
+            0x9Cu8
         } else {
             '?'
         }

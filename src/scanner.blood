@@ -369,6 +369,21 @@ pub fn build_scan_settings_xml(caps: ScannerCapabilities, settings: ScanSettings
     "<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\"><pwg:Version>${caps.version}</pwg:Version><scan:Intent>${intent}</scan:Intent><pwg:ScanRegions><pwg:ScanRegion><pwg:Height>${h}</pwg:Height><pwg:Width>${w}</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>Platen</pwg:InputSource><scan:ColorMode>${settings.color_mode}</scan:ColorMode><scan:XResolution>${settings.dpi}</scan:XResolution><scan:YResolution>${settings.dpi}</scan:YResolution><scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt></scan:ScanSettings>"
 }
 
+priv fn strip_default_port(url: str) -> str {
+    if url.starts_with("http://") {
+        let rest = url[7..url.len()]
+        if (try rest.find(":80/")) is .Ok(i) {
+            return "http://${rest[0..i]}${rest[(i + 3u64)..rest.len()]}"
+        }
+    } else if url.starts_with("https://") {
+        let rest = url[8..url.len()]
+        if (try rest.find(":443/")) is .Ok(i) {
+            return "https://${rest[0..i]}${rest[(i + 4u64)..rest.len()]}"
+        }
+    }
+    url.clone()
+}
+
 priv fn resolve_job_url(base: str, location: str) -> str fails { ScanError } {
     let loc = location.trim()
     let full = if loc.starts_with("http://") || loc.starts_with("https://") {
@@ -376,14 +391,16 @@ priv fn resolve_job_url(base: str, location: str) -> str fails { ScanError } {
     } else {
         join_url(base, loc)
     }
-    if !full.starts_with(base) {
+    let norm_base = strip_default_port(base)
+    let norm_full = strip_default_port(full)
+    if !norm_full.starts_with(norm_base) {
         fail ScanError { message: "The scanner provided an unexpected job address." }
     }
-    let rel = full[base.len()..full.len()].clone()
-    if !rel.starts_with("eSCL/ScanJobs/") {
+    let rel = norm_full[norm_base.len()..norm_full.len()].clone()
+    if !rel.starts_with("eSCL/ScanJobs/") || rel.contains("..") {
         fail ScanError { message: "The scanner provided an unexpected job address." }
     }
-    full
+    norm_full
 }
 
 /// Runs a full eSCL scan job (POST /eSCL/ScanJobs -> GET NextDocument -> DELETE job) and returns JPEG bytes.
@@ -447,6 +464,7 @@ pub fn scan_page_jpeg(
         let resp = try { http.Client.execute(req)? } catch {
             _ => fail ScanError { message: "Failed to download scanned image from device." }
         }
+        if std.sync.Shared.with_mutex(cancel, { f => f }) { fail ScanError { message: "Operation canceled." } }
         if resp.status == 503u16 {
             get_tries += 1u64
             if get_tries > 120u64 { ensure_http_ok(resp.status)? }

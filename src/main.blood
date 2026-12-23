@@ -124,14 +124,13 @@ priv fn bg_worker_loop(
                 }
                 .Discover => {
                     let devs = discover_printers(3000u32)
-                    let _ = ev_sink.try_send(.Discovered { devices: devs, error: .None })
+                    let _ = ev_sink.try_send(.Discovered { devices: devs })
                 }
                 .RefreshStatus => {
-                    session_probe_device(shared)
+                    session_probe_device(shared, true)
                     let _ = ev_sink.try_send(.StatusUpdated)
                 }
                 .Scan { settings } => {
-                    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
                     let _ = try session_run_scan(shared, settings, cancel)
                     let _ = ev_sink.try_send(.PreviewUpdated)
                 }
@@ -206,7 +205,13 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
 
     let mcp_cfg = match try load_mcp_settings(profile) {
         .Ok(c) => c
-        .Err(_) => LocalMcpSettings { enabled: false, port: 52743u16, bearer_token: generate_bearer_token() }
+        .Err(_) => {
+            let tok = match try generate_bearer_token() {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+            LocalMcpSettings { enabled: false, port: 52743u16, bearer_token: tok }
+        }
     }
     let mcp_stat = if mcp_cfg.enabled { "MCP: http://127.0.0.1:${mcp_cfg.port}/mcp" } else { t(lang, "McpStopped") }
 
@@ -270,7 +275,6 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
             run_mcp_server_loop(shared_mcp, cancel_mcp, ctrl_mcp)
         }
 
-        let theme_tok = ui_theme_token(dark)
         let icon_applied = false
         let need_bring_to_front = false
         let auto_ocr_sent_key = ""
@@ -285,7 +289,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         close: .Ask
                         visible: !s.hidden_in_tray
                     }
-                    theme: theme_tok
+                    theme: ui_theme_token(s.dark)
                 }
                 sh.window_with(.Main, title, spec)
                 sh.on_close(.HideToTray)
@@ -387,6 +391,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                     .MovePageUp => {
                         if s.selected_page_id is .Some(sid) {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if ss.busy { return }
                                 let ids = doc_active_ids(ss.doc)
                                 let pos: Option<u64> = .None
                                 for i in 0..ids.len() { if ids[i] == sid { pos = .Some(i) } }
@@ -402,6 +407,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                     .MovePageDown => {
                         if s.selected_page_id is .Some(sid) {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if ss.busy { return }
                                 let ids = doc_active_ids(ss.doc)
                                 let pos: Option<u64> = .None
                                 for i in 0..ids.len() { if ids[i] == sid { pos = .Some(i) } }
@@ -417,16 +423,22 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                     .DeletePage => {
                         if s.selected_page_id is .Some(sid) {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if ss.busy { return }
                                 let _ = try doc_remove_pages(mut ss.doc, [sid.clone()])
                             })
                         }
                     }
                     .ToggleRemovedList => s.show_removed = !s.show_removed
                     .RestorePage(pid) => {
-                        std.sync.Shared.with_mutex(shared, { mut ss =>
-                            let _ = try doc_restore_pages(mut ss.doc, [pid.clone()])
+                        let ok = std.sync.Shared.with_mutex(shared, { mut ss =>
+                            if ss.busy { return false }
+                            (try doc_restore_pages(mut ss.doc, [pid.clone()])).is_ok()
                         })
-                        s.selected_page_id = .Some(pid)
+                        if ok {
+                            s.showing_preview = false
+                            s.selected_page_id = .Some(pid)
+                            s.preserve_selection_once = true
+                        }
                     }
                     .NewDoc => {
                         if s.doc_dirty || !s.removed_pages.is_empty() {
@@ -454,6 +466,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                     .ResetCorrections => update_page_adj(shared, s.selected_page_id, .Some(0i32), .Some(0i32), .Some(0i32))
                     .ToggleOcr => {
                         std.sync.Shared.with_mutex(shared, { mut ss =>
+                            if ss.busy { return }
                             ss.doc.ocr_enabled = !ss.doc.ocr_enabled
                             doc_touch(mut ss.doc)
                         })
@@ -462,6 +475,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         let next_b: OcrBackend = if i == 1u64 { .Paddle } else { .Windows }
                         if s.selected_page_id is .Some(sid) {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if ss.busy { return }
                                 if doc_find_index(ss.doc, sid, false) is .Some(idx) {
                                     ss.doc.pages[idx].ocr_backend = next_b
                                     ss.doc.pages[idx].ocr = .None
@@ -474,6 +488,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         let next_l = if i == 0u64 { "de-DE" } else { "en-US" }
                         if s.selected_page_id is .Some(sid) {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if ss.busy { return }
                                 if doc_find_index(ss.doc, sid, false) is .Some(idx) {
                                     ss.doc.pages[idx].ocr_language = next_l
                                     ss.doc.pages[idx].ocr = .None
@@ -499,14 +514,19 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         let _ = cmd_sink.try_send(.RefreshStatus)
                     }
                     .ToggleMcp => {
-                        s.mcp_settings.enabled = !s.mcp_settings.enabled
-                        let _ = try save_mcp_settings(profile, s.mcp_settings)
-                        std.sync.Shared.with_mutex(mcp_ctrl, { mut c =>
-                            c.enabled = s.mcp_settings.enabled
-                            c.port = s.mcp_settings.port
-                            c.bearer_token = s.mcp_settings.bearer_token.clone()
-                        })
-                        s.mcp_status = if s.mcp_settings.enabled { "MCP: http://127.0.0.1:${s.mcp_settings.port}/mcp" } else { t(s.lang, "McpStopped") }
+                        let next_en = !s.mcp_settings.enabled
+                        if next_en && (try validate_mcp_settings(s.mcp_settings)).is_err() {
+                            s.mcp_status = "MCP cannot be enabled: invalid bearer token."
+                        } else {
+                            s.mcp_settings.enabled = next_en
+                            let _ = try save_mcp_settings(profile, s.mcp_settings)
+                            std.sync.Shared.with_mutex(mcp_ctrl, { mut c =>
+                                c.enabled = s.mcp_settings.enabled
+                                c.port = s.mcp_settings.port
+                                c.bearer_token = s.mcp_settings.bearer_token.clone()
+                            })
+                            s.mcp_status = if s.mcp_settings.enabled { "MCP: http://127.0.0.1:${s.mcp_settings.port}/mcp" } else { t(s.lang, "McpStopped") }
+                        }
                     }
                     .PickMcpTransport(i) => s.mcp_transport_idx = i
                     .CopyMcpConfig => {
@@ -549,12 +569,10 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         loop {
                             match ev_ch.try_recv() {
                                 .Ok(ev) => match ev {
-                                    .Discovered { devices, error } => {
+                                    .Discovered { devices } => {
                                         s.picker_searching = false
                                         s.discovered = devices
-                                        if error is .Some(err) {
-                                            s.picker_status = err
-                                        } else if s.discovered.is_empty() {
+                                        if s.discovered.is_empty() {
                                             s.picker_status = t(s.lang, "NoDevicesFound")
                                         } else if s.discovered.len() == 1u64 && s.picker_auto_select {
                                             let dev = s.discovered[0u64].clone()
@@ -580,7 +598,6 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                                     }
                                     .PreviewUpdated => s.preview_dirty = true
                                     .StatusUpdated => {}
-                                    .ErrorMsg { text } => s.status_msg = text
                                 }
                                 .Err(_) => break
                             }
@@ -591,7 +608,6 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         s.hidden_in_tray = true
                         s.hovered_ocr_word = ""
                     }
-                    .Quit => cmds.quit()
                 }
                 sync_ui_from_session(mut s, shared)
                 // Auto-run local OCR on newly scanned/selected pages when enabled and ready.

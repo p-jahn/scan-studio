@@ -120,6 +120,10 @@ pub fn install_paddle_ocr(profile_dir: str) needs { WinPlatform, std.sys.Fs } fa
 
     let ort_zip = std.path.join(dir, "_ort.zip")
     let rapid_zip = std.path.join(dir, "_rapid.nupkg")
+    defer {
+        let _ = try std.sys.Fs.remove(ort_zip)
+        let _ = try std.sys.Fs.remove(rapid_zip)
+    }
 
     let rc1 = WinPlatform.https_download(
         std.bytes.of_str(ORT_DOWNLOAD_URL).view_of(),

@@ -37,11 +37,36 @@ priv fn ct_str_eq(a: str, b: str) -> bool {
     if a.len() != b.len() { return false }
     let diff: u8 = 0u8
     for i in 0..a.len() {
-        let x = a.byte(i)
-        let y = b.byte(i)
-        if x != y { diff = 1u8 }
+        diff = diff | (a.byte(i) ^ b.byte(i))
     }
     diff == 0u8
+}
+
+/// Validates a user-supplied PDF export path: must be a local absolute path ending in `.pdf`,
+/// with no `..` traversal segments, UNC (`\\...`), or Windows device prefixes (`\\.\...`).
+pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
+    let p = path.trim()
+    if p.len() < 7u64 {
+        fail PdfExportError { message: "invalid_path: Supply an absolute local .pdf path." }
+    }
+    if p.starts_with("\\\\") || p.starts_with("//") || p.contains("..") {
+        fail PdfExportError { message: "invalid_path: UNC, device, and relative traversal paths are not allowed." }
+    }
+    let drive = p.byte(0u64)
+    let is_alpha = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
+    let sep = p.byte(2u64)
+    if !is_alpha || p.byte(1u64) != ':' || (sep != '\\' && sep != '/') {
+        fail PdfExportError { message: "invalid_path: Supply an absolute local Windows path (e.g. C:\\scans\\doc.pdf)." }
+    }
+    let n = p.len()
+    let e0 = p.byte(n - 4u64)
+    let e1 = p.byte(n - 3u64)
+    let e2 = p.byte(n - 2u64)
+    let e3 = p.byte(n - 1u64)
+    let is_pdf = e0 == '.' && (e1 == 'p' || e1 == 'P') && (e2 == 'd' || e2 == 'D') && (e3 == 'f' || e3 == 'F')
+    if !is_pdf {
+        fail PdfExportError { message: "invalid_path: Export path must end in .pdf." }
+    }
 }
 
 priv fn rpc_ok(id_raw: str, result_json: str) -> str {
@@ -97,10 +122,10 @@ priv fn mcp_tools_list_json() -> str {
     b.push_str("{\"name\":\"page_adjust\",\"description\":\"Adjust brightness, contrast, saturation (-100..100), or rotation (0/90/180/270).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"pageId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"brightness\":{\"type\":\"integer\"},\"contrast\":{\"type\":\"integer\"},\"saturation\":{\"type\":\"integer\"},\"rotation\":{\"type\":\"integer\"}},\"required\":[\"documentId\",\"pageId\",\"expectedRevision\"]}},")
     b.push_str("{\"name\":\"page_get_preview\",\"description\":\"Return an existing page as a JPEG preview image.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"pageId\":{\"type\":\"string\"},\"original\":{\"type\":\"boolean\"}},\"required\":[\"documentId\",\"pageId\"]}},")
     b.push_str("{\"name\":\"ocr_configure\",\"description\":\"Enable/disable OCR and set page OCR backend (Windows or Paddle) and language (de-DE or en-US) for selected or all active pages.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"enabled\":{\"type\":\"boolean\"},\"backend\":{\"type\":\"string\"},\"language\":{\"type\":\"string\"},\"pageIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"documentId\",\"expectedRevision\"]}},")
-    b.push_str("{\"name\":\"ocr_run\",\"description\":\"Recognize text on active pages using local Windows OCR.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"requestId\":{\"type\":\"string\"}},\"required\":[\"documentId\",\"requestId\"]}},")
+    b.push_str("{\"name\":\"ocr_run\",\"description\":\"Recognize text on active pages using the configured local OCR engine (Windows OCR or PaddleOCR).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"}},\"required\":[\"documentId\"]}},")
     b.push_str("{\"name\":\"ocr_get_text\",\"description\":\"Read available OCR text and normalized word boxes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"}},\"required\":[\"documentId\"]}},")
     b.push_str("{\"name\":\"ocr_search\",\"description\":\"Search available active-page OCR text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"documentId\",\"query\"]}},")
-    b.push_str("{\"name\":\"pdf_export\",\"description\":\"Export active pages to a PDF file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"requestId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"includeOcr\":{\"type\":\"boolean\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"documentId\",\"requestId\",\"expectedRevision\"]}}")
+    b.push_str("{\"name\":\"pdf_export\",\"description\":\"Export active pages to a PDF file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"includeOcr\":{\"type\":\"boolean\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"documentId\",\"expectedRevision\"]}}")
     b.push_str("]}")
     try { b.to_str()? } catch { _ => "{\"tools\":[]}" }
 }
@@ -208,7 +233,7 @@ priv fn dispatch_mcp_tool(
     match name {
         "device_get_status" => {
             if cursor_opt_bool(args, "refresh") ?? false {
-                session_probe_device(shared)
+                session_probe_device(shared, true)
             }
             std.sync.Shared.with_mutex(shared, { s =>
                 let configured = if s.device is .Some(_) { "true" } else { "false" }
@@ -275,7 +300,6 @@ priv fn dispatch_mcp_tool(
             let dpi = (cursor_opt_u64(args, "dpi") ?? (if preview { 75u64 } else { 300u64 })).to_u32()
             let color_mode = cursor_opt_str(args, "colorMode") ?? "RGB24"
             let a4 = cursor_opt_bool(args, "a4") ?? true
-            std.sync.Shared.with_mutex(cancel, { mut f => f = false })
             let r = try session_run_scan(shared, ScanSettings { dpi: dpi, color_mode: color_mode, a4: a4, preview: preview }, cancel)
             match r {
                 .Ok(page_id) => {
@@ -436,18 +460,50 @@ priv fn dispatch_mcp_tool(
         }
         "ocr_run" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
-            let ids = std.sync.Shared.with_mutex(shared, { s =>
-                if s.doc.id != doc_id { return [] }
-                doc_active_ids(s.doc)
+            let start_res: Result<Vec<str>, str> = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.doc.id != doc_id { return .Err("document_not_found") }
+                if s.busy { return .Err("busy") }
+                let ids = doc_active_ids(s.doc)
+                if ids.is_empty() { return .Err("No active pages to recognize.") }
+                s.busy = true
+                s.busy_kind = "ocr"
+                s.scan_started_ms = WinPlatform.monotonic_ms()
+                s.scan_expected_secs = .None
+                s.progress_percent = .Some(5u32)
+                s.message = "Recognizing text ..."
+                .Ok(ids)
             })
-            if ids.is_empty() { return tool_error("No active pages to recognize.") }
+            let ids = match start_res {
+                .Ok(v) => v
+                .Err(msg) => return tool_error(msg)
+            }
             let total_words: u64 = 0u64
-            for pid in ids {
+            let n_pages = ids.len()
+            for i in 0..n_pages {
+                let pid = ids[i].clone()
+                std.sync.Shared.with_mutex(shared, { mut s =>
+                    s.progress_percent = .Some(((i * 100u64) / n_pages).to_u32())
+                    s.message = "OCR · page ${i + 1u64} / ${n_pages} ..."
+                })
                 match try session_run_ocr_page(shared, pid) {
                     .Ok(n) => total_words += n
-                    .Err(e) => return tool_error(e.message)
+                    .Err(e) => {
+                        std.sync.Shared.with_mutex(shared, { mut s =>
+                            s.busy = false
+                            s.busy_kind = ""
+                            s.progress_percent = .None
+                            s.message = e.message.clone()
+                        })
+                        return tool_error(e.message)
+                    }
                 }
             }
+            std.sync.Shared.with_mutex(shared, { mut s =>
+                s.busy = false
+                s.busy_kind = ""
+                s.progress_percent = .None
+                s.message = "${total_words} word(s) recognized"
+            })
             tool_text_result("{\"state\":\"completed\",\"documentId\":${json_escape(doc_id)},\"wordCount\":${total_words}}", false)
         }
         "ocr_get_text" => {
@@ -501,8 +557,14 @@ priv fn dispatch_mcp_tool(
             })
             let .Some((def_path, def_ocr)) = info else { return tool_error("revision_conflict_or_not_found") }
             let target = cursor_opt_str(args, "path") ?? def_path
+            if (try validate_pdf_export_path(target)) is .Err(e) {
+                return tool_error(e.message)
+            }
             let include_ocr = cursor_opt_bool(args, "includeOcr") ?? def_ocr
             let overwrite = cursor_opt_bool(args, "overwrite") ?? false
+            if !overwrite && (std.sys.Fs.exists(target) ?? false) {
+                return tool_error("file_exists: Target PDF already exists; set overwrite=true to replace.")
+            }
             match try session_export_pdf(shared, target, include_ocr, overwrite) {
                 .Ok((pages, words)) => {
                     let ocr_s = if include_ocr { "true" } else { "false" }
@@ -650,8 +712,17 @@ priv layer McpStreamApp(
             return http.StreamAction.Respond
         }
         if check_mcp_http_auth(req, port, bearer_token) is .Some(err_resp) {
-            let msg = std.bytes.of_str("Unauthorized")
-            http.write_bytes_response(mut tx, err_resp.status, "text/plain", msg.view_of(), date, close)
+            let r = http.begin_response(mut tx, err_resp.status, date)
+            let body_s = if err_resp.status == 400u16 { "Bad Host" } else if err_resp.status == 403u16 { "Forbidden Origin" } else { "Unauthorized" }
+            let extra_h = if err_resp.status == 401u16 {
+                "Content-Type: text/plain\r\nWWW-Authenticate: Bearer\r\nContent-Length: ${body_s.len()}\r\n"
+            } else {
+                "Content-Type: text/plain\r\nContent-Length: ${body_s.len()}\r\n"
+            }
+            http.push_header_lines(mut tx, r, extra_h)
+            if close { http.push_header_lines(mut tx, r, "Connection: close\r\n") }
+            http.finish_headers(mut tx, move r)
+            tx.push_str(body_s)
             return http.StreamAction.Respond
         }
         let body = req.body_bytes()
@@ -783,7 +854,7 @@ priv fn run_mcp_http_once(
                         }
 
                         if !r.is_draining() {
-                            let should_stop = std.sync.Shared.with_mutex(ctrl, { c => c.shutdown || !c.enabled || c.port != port })
+                            let should_stop = std.sync.Shared.with_mutex(ctrl, { c => c.shutdown || !c.enabled || c.port != port || c.bearer_token != bearer_token })
                             if should_stop {
                                 r.begin_drain_sockets(t, cur.ms, 250u64)
                             }

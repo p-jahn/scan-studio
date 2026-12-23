@@ -44,7 +44,6 @@ pub enum UiMsg {
     PollTick
     ProbeTick
     HideToTray
-    Quit
 }
 
 pub enum BgCmd {
@@ -59,11 +58,10 @@ pub enum BgCmd {
 }
 
 pub enum BgEvent {
-    Discovered { devices: Vec<PrinterDevice>, error: Option<str> }
+    Discovered { devices: Vec<PrinterDevice> }
     PaddleInstalled { ok: bool, error: Option<str> }
     PreviewUpdated
     StatusUpdated
-    ErrorMsg { text: str }
 }
 
 pub struct UiState {
@@ -76,6 +74,7 @@ pub struct UiState {
     pub selected_color_idx: u64 = 0u64
     pub selected_area_idx: u64 = 0u64
     pub selected_page_id: Option<str> = .None
+    pub preserve_selection_once: bool = false
     pub showing_preview: bool = false
     pub show_removed: bool = false
     pub picker_open: bool = false
@@ -117,8 +116,6 @@ pub struct UiState {
     pub cur_ocr_backend: OcrBackend = .Windows
     pub cur_ocr_lang: str = "en-US"
     pub cur_ocr_status: str = ""
-    pub cur_ocr_words: u64 = 0u64
-    pub cur_ocr_sample: str = ""
     pub cur_ocr_missing: bool = false
     pub hovered_ocr_word: str = ""
     pub hover_x: f32 = 0.0
@@ -147,7 +144,6 @@ pub struct UiState {
 
 pub struct PageSummary {
     pub id: str
-    pub number: u64
     pub label: str
     pub detail: str
 }
@@ -213,14 +209,16 @@ pub fn sync_ui_from_session(mut u: UiState, shared: std.sync.Shared<std.sync.Mut
         u.removed_pages.clear()
         for p in s.doc.pages {
             if p.removed {
-                u.removed_pages.push(PageSummary { id: p.id.clone(), number: 0u64, label: p.id.clone(), detail: page_detail(p, u.lang) })
+                u.removed_pages.push(PageSummary { id: p.id.clone(), label: p.id.clone(), detail: page_detail(p, u.lang) })
             } else {
                 let lbl = if u.lang is .De { "Seite ${p.number}" } else { "Page ${p.number}" }
-                u.active_pages.push(PageSummary { id: p.id.clone(), number: p.number, label: lbl, detail: page_detail(p, u.lang) })
+                u.active_pages.push(PageSummary { id: p.id.clone(), label: lbl, detail: page_detail(p, u.lang) })
             }
         }
 
-        if u.active_pages.len() > prev_active_len && !u.active_pages.is_empty() {
+        if u.preserve_selection_once {
+            u.preserve_selection_once = false
+        } else if u.active_pages.len() > prev_active_len && !u.active_pages.is_empty() {
             u.showing_preview = false
             u.selected_page_id = .Some(u.active_pages[u.active_pages.len() - 1u64].id.clone())
         } else if !u.showing_preview {
@@ -266,22 +264,13 @@ pub fn sync_ui_from_session(mut u: UiState, shared: std.sync.Shared<std.sync.Mut
             }
             if !u.ocr_enabled {
                 u.cur_ocr_status = t(u.lang, "OcrOff")
-                u.cur_ocr_words = 0u64
-                u.cur_ocr_sample = ""
                 u.cur_ocr_missing = false
             } else if p.ocr is .Some(o) {
-                u.cur_ocr_words = o.words.len()
                 u.cur_ocr_missing = false
                 u.cur_ocr_status = if u.lang is .De { "${o.words.len()} Wörter erkannt" } else { "${o.words.len()} words recognized" }
-                let sample_parts: Vec<str> = []
-                let limit = std.num.min<u64>(18u64, o.words.len())
-                for i in 0..limit { sample_parts.push(o.words[i].text.clone()) }
-                u.cur_ocr_sample = std.text.join(sample_parts, " ")
             } else {
-                u.cur_ocr_words = 0u64
                 u.cur_ocr_missing = !u.showing_preview
                 u.cur_ocr_status = if u.showing_preview { t(u.lang, "OcrSelectPage") } else { t(u.lang, "OcrRecognizing") }
-                u.cur_ocr_sample = ""
             }
             let key = "${p.id}:${p.rotation}:${p.adjustments.brightness}:${p.adjustments.contrast}:${p.adjustments.saturation}:${ocr_tag}"
             if key != u.last_preview_key {
@@ -295,8 +284,7 @@ pub fn sync_ui_from_session(mut u: UiState, shared: std.sync.Shared<std.sync.Mut
             u.cur_contrast = 0i32
             u.cur_saturation = 0i32
             u.cur_ocr_status = if u.ocr_enabled { t(u.lang, "OcrSelectPage") } else { t(u.lang, "OcrOff") }
-            u.cur_ocr_words = 0u64
-            u.cur_ocr_sample = ""
+            u.cur_ocr_missing = false
             if !u.last_preview_key.is_empty() {
                 u.last_preview_key = ""
                 u.preview_dirty = true
@@ -313,18 +301,22 @@ pub fn upload_preview_if_needed(
 ) needs { ui.WindowHost } {
     if !u.preview_dirty { return }
     u.preview_dirty = false
-    let rgba_opt: Option<image.Image> = std.sync.Shared.with_mutex(shared, { s =>
+    let page_snap: Option<(ScanPage, bool)> = std.sync.Shared.with_mutex(shared, { s =>
         if u.showing_preview {
-            if s.quick_preview is .Some(qp) { return .Some(page_display_rgba(qp, false)) }
+            if s.quick_preview is .Some(qp) { return .Some((qp.clone(), false)) }
             return .None
         }
         if u.selected_page_id is .Some(sid) {
             if doc_find_index(s.doc, sid, false) is .Some(idx) {
-                return .Some(page_display_rgba(s.doc.pages[idx], s.doc.ocr_enabled))
+                return .Some((s.doc.pages[idx].clone(), s.doc.ocr_enabled))
             }
         }
         .None
     })
+    let rgba_opt: Option<image.Image> = match page_snap {
+        .Some((pg, draw_ocr)) => .Some(page_display_rgba(pg, draw_ocr))
+        .None => .None
+    }
     match rgba_opt {
         .Some(img) => {
             u.preview_w = img.w

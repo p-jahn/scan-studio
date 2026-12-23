@@ -189,7 +189,6 @@ int64_t scan_win_save_pdf_dialog(
 // ── mDNS Discovery (_uscan._tcp.local. and _uscans._tcp.local.) ─────────────
 
 typedef struct {
-    char name[256];
     char target[256];
     uint16_t port;
     int is_https;
@@ -361,8 +360,8 @@ int64_t scan_win_mdns_discover(uint32_t timeout_ms, uint8_t *out_buf, size_t out
                             }
                         }
                         if (!dup) {
-                            strncpy(srvs[srv_count].name, rr_name, sizeof(srvs[srv_count].name) - 1);
                             strncpy(srvs[srv_count].target, target, sizeof(srvs[srv_count].target) - 1);
+                            srvs[srv_count].target[sizeof(srvs[srv_count].target) - 1] = '\0';
                             srvs[srv_count].port = port;
                             srvs[srv_count].is_https = is_uscans ? 1 : 0;
                             srv_count++;
@@ -380,7 +379,9 @@ int64_t scan_win_mdns_discover(uint32_t timeout_ms, uint8_t *out_buf, size_t out
                 }
                 if (!dup) {
                     strncpy(hosts[host_count].host, rr_name, sizeof(hosts[host_count].host) - 1);
+                    hosts[host_count].host[sizeof(hosts[host_count].host) - 1] = '\0';
                     strncpy(hosts[host_count].ip, ip, sizeof(hosts[host_count].ip) - 1);
+                    hosts[host_count].ip[sizeof(hosts[host_count].ip) - 1] = '\0';
                     host_count++;
                 }
             }
@@ -589,13 +590,15 @@ int64_t scan_win_ocr_rgba(
     void *mem_ref = NULL;
     if (FAILED((*(IMemoryBuffer_v **)mem_buf)->CreateReference(mem_buf, &mem_ref))) goto cleanup_h;
     HRESULT qi_hr = (*(IInspectable_v **)mem_ref)->QueryInterface(mem_ref, &IID_IMemoryBufferByteAccess, &byte_access);
+    int copied_ok = 0;
     if (SUCCEEDED(qi_hr) && byte_access) {
         BYTE *dst = NULL;
         UINT32 cap = 0;
         if (SUCCEEDED((*(IMemoryBufferByteAccess_v **)byte_access)->GetBuffer(byte_access, &dst, &cap))) {
             size_t needed = (size_t)width * (size_t)height * 4;
-            if (cap >= needed) {
+            if (dst && cap >= needed) {
                 memcpy(dst, rgba, needed);
+                copied_ok = 1;
             }
         }
     }
@@ -603,16 +606,22 @@ int64_t scan_win_ocr_rgba(
     COM_RELEASE(mem_ref);
     COM_RELEASE(mem_buf);
     COM_RELEASE(buf_obj);
+    if (!copied_ok) goto cleanup_h;
 
     if (FAILED((*(IOcrEngine_v **)ocr_engine)->RecognizeAsync(ocr_engine, bitmap, &async_op)) || !async_op) goto cleanup_h;
     if (FAILED((*(IInspectable_v **)async_op)->QueryInterface(async_op, &IID_IAsyncInfo, &async_info))) goto cleanup_h;
 
+    int completed = 0;
     for (int iter = 0; iter < 6000; iter++) {
         WAsyncStatus st = WAsync_Started;
         if (FAILED((*(IAsyncInfo_v **)async_info)->get_Status(async_info, &st))) goto cleanup_h;
-        if (st == WAsync_Completed) break;
+        if (st == WAsync_Completed) { completed = 1; break; }
         if (st == WAsync_Error || st == WAsync_Canceled) goto cleanup_h;
         Sleep(5);
+    }
+    if (!completed) {
+        (*(IAsyncInfo_v **)async_info)->Cancel(async_info);
+        goto cleanup_h;
     }
 
     if (FAILED((*(IAsyncOperation_v **)async_op)->GetResults(async_op, &ocr_result)) || !ocr_result) goto cleanup_h;
@@ -787,25 +796,32 @@ static BOOL CALLBACK apply_icon_enum_cb(HWND hwnd, LPARAM lp) {
     return TRUE;
 }
 
+static HICON g_cached_big_icon = NULL;
+static HICON g_cached_sm_icon = NULL;
+static int g_icons_loaded = 0;
+
 int32_t scan_win_apply_icon(void) {
-    wchar_t exe_path[MAX_PATH * 2];
-    DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 2 - 1);
-    if (n == 0 || n >= MAX_PATH * 2 - 32) return 0;
-    exe_path[n] = L'\0';
-    wchar_t *slash = wcsrchr(exe_path, L'\\');
-    if (!slash) return 0;
-    wcscpy(slash + 1, L"ScanStudio.ico");
+    if (!g_icons_loaded) {
+        g_icons_loaded = 1;
+        wchar_t exe_path[MAX_PATH * 2];
+        DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 2 - 1);
+        if (n > 0 && n < MAX_PATH * 2 - 32) {
+            exe_path[n] = L'\0';
+            wchar_t *slash = wcsrchr(exe_path, L'\\');
+            if (slash) {
+                wcscpy(slash + 1, L"ScanStudio.ico");
+                int cx_big = GetSystemMetrics(SM_CXICON);
+                int cy_big = GetSystemMetrics(SM_CYICON);
+                int cx_sm  = GetSystemMetrics(SM_CXSMICON);
+                int cy_sm  = GetSystemMetrics(SM_CYSMICON);
+                g_cached_big_icon = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE);
+                g_cached_sm_icon  = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx_sm, cy_sm, LR_LOADFROMFILE);
+            }
+        }
+    }
+    if (!g_cached_big_icon && !g_cached_sm_icon) return 0;
 
-    int cx_big = GetSystemMetrics(SM_CXICON);
-    int cy_big = GetSystemMetrics(SM_CYICON);
-    int cx_sm  = GetSystemMetrics(SM_CXSMICON);
-    int cy_sm  = GetSystemMetrics(SM_CYSMICON);
-
-    HICON big = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE);
-    HICON sm  = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx_sm, cy_sm, LR_LOADFROMFILE);
-    if (!big && !sm) return 0;
-
-    IconEnumCtx ctx = { GetCurrentProcessId(), big, sm, 0 };
+    IconEnumCtx ctx = { GetCurrentProcessId(), g_cached_big_icon, g_cached_sm_icon, 0 };
     EnumWindows(apply_icon_enum_cb, (LPARAM)&ctx);
     return ctx.applied;
 }
@@ -868,7 +884,7 @@ int32_t scan_win_https_download(
 
     hSession = WinHttpOpen(L"ScanStudio/0.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) goto done;
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
     WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 60000);
 
@@ -893,6 +909,8 @@ int32_t scan_win_https_download(
     if (hFile == INVALID_HANDLE_VALUE) goto done;
 
     uint8_t buf[65536];
+    uint64_t total_downloaded = 0;
+    const uint64_t max_download_bytes = 256ULL * 1024ULL * 1024ULL;
     for (;;) {
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hRequest, &avail)) goto done;
@@ -902,6 +920,8 @@ int32_t scan_win_https_download(
             DWORD got = 0;
             if (!WinHttpReadData(hRequest, buf, chunk, &got)) goto done;
             if (got == 0) break;
+            total_downloaded += (uint64_t)got;
+            if (total_downloaded > max_download_bytes) { ret = -5; goto done; }
             if (BCryptHashData(hHash, buf, got, 0) != 0) goto done;
             DWORD written = 0;
             if (!WriteFile(hFile, buf, got, &written, NULL) || written != got) goto done;
@@ -954,9 +974,12 @@ typedef struct {
 static BOOL CALLBACK find_main_win_cb(HWND hwnd, LPARAM lp) {
     FindWinCtx *ctx = (FindWinCtx *)lp;
     if (hwnd == g_tray_hwnd) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == ctx->pid && IsWindowVisible(hwnd)) {
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_OVERLAPPEDWINDOW) == 0) return TRUE;
         ctx->hwnd = hwnd;
         g_main_hwnd = hwnd;
         return FALSE;
@@ -972,6 +995,8 @@ int32_t scan_win_cursor_in_window(float *out_x, float *out_y, float *out_w, floa
 
     POINT pt;
     if (!GetCursorPos(&pt)) return 0;
+    HWND under = WindowFromPoint(pt);
+    if (under != ctx.hwnd && GetAncestor(under, GA_ROOT) != ctx.hwnd) return 0;
     if (!ScreenToClient(ctx.hwnd, &pt)) return 0;
 
     RECT rc;
@@ -1054,10 +1079,15 @@ int32_t scan_win_restore_window_rect(int32_t x, int32_t y, int32_t w, int32_t h,
 
 static volatile LONG g_tray_action = 0;
 static HANDLE g_tray_thread = NULL;
+static HANDLE g_tray_stop_event = NULL;
+static UINT g_wm_taskbar_created = 0;
+static HICON g_tray_icon_handle = NULL;
+static int g_tray_icon_owned = 0;
 static wchar_t g_tray_open_lbl[128] = L"Open Scan Studio";
 static wchar_t g_tray_quit_lbl[128] = L"Quit";
 
-static HICON load_app_small_icon(void) {
+static HICON load_app_small_icon(int *out_owned) {
+    *out_owned = 0;
     wchar_t exe_path[MAX_PATH * 2];
     DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 2 - 1);
     if (n > 0 && n < MAX_PATH * 2 - 32) {
@@ -1068,13 +1098,31 @@ static HICON load_app_small_icon(void) {
             int cx = GetSystemMetrics(SM_CXSMICON);
             int cy = GetSystemMetrics(SM_CYSMICON);
             HICON ico = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE);
-            if (ico) return ico;
+            if (ico) { *out_owned = 1; return ico; }
         }
     }
     return LoadIconW(NULL, IDI_APPLICATION);
 }
 
+static void add_tray_icon(HWND hwnd, HICON hico) {
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_SCAN_TRAY;
+    nid.hIcon = hico;
+    wcsncpy(nid.szTip, L"Scan Studio", (sizeof(nid.szTip) / sizeof(nid.szTip[0])) - 1);
+    nid.szTip[(sizeof(nid.szTip) / sizeof(nid.szTip[0])) - 1] = L'\0';
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
+        add_tray_icon(hwnd, g_tray_icon_handle);
+        return 0;
+    }
     if (msg == WM_SCAN_TRAY) {
         UINT ev = LOWORD(lp);
         if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
@@ -1119,6 +1167,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static DWORD WINAPI tray_thread_main(LPVOID param) {
     (void)param;
+    g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     HINSTANCE hinst = GetModuleHandleW(NULL);
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
@@ -1131,34 +1180,27 @@ static DWORD WINAPI tray_thread_main(LPVOID param) {
     if (!hwnd) return 0;
     g_tray_hwnd = hwnd;
 
-    HICON hico = load_app_small_icon();
-    NOTIFYICONDATAW nid;
-    memset(&nid, 0, sizeof(nid));
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = hwnd;
-    nid.uID = 1;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.uCallbackMessage = WM_SCAN_TRAY;
-    nid.hIcon = hico;
-    wcsncpy(nid.szTip, L"Scan Studio", (sizeof(nid.szTip) / sizeof(nid.szTip[0])) - 1);
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    g_tray_icon_handle = load_app_small_icon(&g_tray_icon_owned);
+    add_tray_icon(hwnd, g_tray_icon_handle);
+
+    HANDLE waits[2];
+    DWORD wait_cnt = 0;
+    if (g_tray_stop_event) waits[wait_cnt++] = g_tray_stop_event;
+    if (g_reopen_event) waits[wait_cnt++] = g_reopen_event;
 
     MSG m;
     for (;;) {
-        if (g_reopen_event) {
-            DWORD r = MsgWaitForMultipleObjects(1, &g_reopen_event, FALSE, INFINITE, QS_ALLINPUT);
-            if (r == WAIT_OBJECT_0) {
-                InterlockedExchange(&g_tray_action, 1);
-                continue;
-            }
-            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
-                if (m.message == WM_QUIT) goto done;
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
-        } else {
-            BOOL gm = GetMessageW(&m, NULL, 0, 0);
-            if (gm <= 0) break;
+        DWORD r = MsgWaitForMultipleObjects(wait_cnt, waits, FALSE, INFINITE, QS_ALLINPUT);
+        if (g_tray_stop_event && r == WAIT_OBJECT_0) {
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            break;
+        }
+        if (g_reopen_event && ((g_tray_stop_event && r == WAIT_OBJECT_0 + 1) || (!g_tray_stop_event && r == WAIT_OBJECT_0))) {
+            InterlockedExchange(&g_tray_action, 1);
+            continue;
+        }
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) goto done;
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -1166,7 +1208,9 @@ static DWORD WINAPI tray_thread_main(LPVOID param) {
 
 done:
     g_tray_hwnd = NULL;
-    if (hico) DestroyIcon(hico);
+    if (g_tray_icon_handle && g_tray_icon_owned) DestroyIcon(g_tray_icon_handle);
+    g_tray_icon_handle = NULL;
+    g_tray_icon_owned = 0;
     return 0;
 }
 
@@ -1183,6 +1227,7 @@ int32_t scan_win_tray_init(
         int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)quit_lbl, (int)quit_len, g_tray_quit_lbl, 127);
         if (n > 0) g_tray_quit_lbl[n] = L'\0';
     }
+    g_tray_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_tray_thread = CreateThread(NULL, 0, tray_thread_main, NULL, 0, NULL);
     return g_tray_thread ? 1 : 0;
 }
@@ -1192,17 +1237,18 @@ int32_t scan_win_tray_poll(void) {
 }
 
 int32_t scan_win_tray_destroy(void) {
-    if (g_tray_hwnd) {
-        PostMessageW(g_tray_hwnd, WM_CLOSE, 0, 0);
-    }
+    if (g_tray_stop_event) SetEvent(g_tray_stop_event);
+    if (g_tray_hwnd) PostMessageW(g_tray_hwnd, WM_CLOSE, 0, 0);
+    int exited = 1;
     if (g_tray_thread) {
-        WaitForSingleObject(g_tray_thread, 1500);
+        DWORD wr = WaitForSingleObject(g_tray_thread, 2000);
+        exited = (wr == WAIT_OBJECT_0) ? 1 : 0;
         CloseHandle(g_tray_thread);
         g_tray_thread = NULL;
     }
-    if (g_reopen_event) {
-        CloseHandle(g_reopen_event);
-        g_reopen_event = NULL;
+    if (exited) {
+        if (g_tray_stop_event) { CloseHandle(g_tray_stop_event); g_tray_stop_event = NULL; }
+        if (g_reopen_event) { CloseHandle(g_reopen_event); g_reopen_event = NULL; }
     }
     if (g_instance_mutex) {
         CloseHandle(g_instance_mutex);

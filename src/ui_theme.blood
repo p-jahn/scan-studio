@@ -47,27 +47,6 @@ pub fn accent_button<Msg: std.Clone>(
     }
 }
 
-pub fn accent_badge<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    accent: ui.Color,
-    fg: ui.Color,
-) {
-    let pill_st = v.style(ui.Style {
-        bg: .Some(accent)
-        corners: .Capsule
-        pad: ui.Insets.xy(10.0, 3.0)
-    })
-    let txt_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
-        color: .Some(fg)
-    })
-    v.row(key, ui.Box { w: .Hug, align: .Center, style: pill_st }) { mut v =>
-        v.text("lbl", label, txt_st)
-    }
-}
-
 pub fn accent_tabs<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     key: str,

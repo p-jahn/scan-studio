@@ -54,3 +54,13 @@ test "mcp json-rpc handles initialize, tools/list, and document_list" {
         assert dedup_s.contains("page-99")
     }
 }
+
+test "mcp pdf_export path validation rejects traversal, UNC, device, and non-pdf paths" {
+    validate_pdf_export_path("C:\\Users\\Petru\\scans\\Scan-2026.pdf")?
+    validate_pdf_export_path("D:/docs/report.PDF")?
+    assert (try validate_pdf_export_path("C:\\Users\\Petru\\..\\secret.pdf")).is_err()
+    assert (try validate_pdf_export_path("\\\\evil-host\\share\\out.pdf")).is_err()
+    assert (try validate_pdf_export_path("\\\\.\\COM1.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\Users\\Petru\\scans\\run.exe")).is_err()
+    assert (try validate_pdf_export_path("relative\\file.pdf")).is_err()
+}
