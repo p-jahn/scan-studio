@@ -50,7 +50,7 @@ priv fn parse_ocr_tsv(text: str, sx: f64, sy: f64) -> Vec<RecognizedWord> {
     words
 }
 
-/// Runs local Windows OCR (native WinRT COM, zero .NET) on an RGBA image.
+/// Runs local Windows OCR on an RGBA image.
 /// Maps recognized word boxes back to full-resolution `(orig_w, orig_h)` pixel coordinates.
 pub fn recognize_rgba_windows(
     src: image.Image,

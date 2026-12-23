@@ -1,12 +1,12 @@
-# Scan Studio (Blood)
+# Scan Studio
 
-A native Windows desktop scanner app written in [Blood](https://github.com/anomalyco/blood) with **zero .NET dependencies** and **zero bundled external DLLs** (pure native Win32, Direct3D 12, DirectWrite, WIC, and WinRT COM OCR). Tested with the HP DeskJet 2700 over Wi-Fi; other eSCL scanners are not verified.
+A Windows desktop scanner app written in [Blood](https://github.com/anomalyco/blood). Tested with the HP DeskJet 2700 over Wi-Fi; other eSCL scanners are not verified.
 
 - Automatic mDNS device discovery (`_uscan._tcp.local.` / `_uscans._tcp.local.`) and offline/reconnect detection.
 - Fast 75 DPI preview, selectable DPI and color mode, and multipage PDF 1.4 export with timestamped filenames.
 - Rotate, reorder, delete/restore (recycle bin), and adjust brightness, contrast, and saturation per page.
 - Local OCR for searchable PDFs with interactive word highlight previews:
-  - **Windows OCR** (native WinRT COM, no .NET) built in (`de-DE` / `en-US`).
+  - **Windows OCR** built in (`de-DE` / `en-US`).
   - **PaddleOCR (PP-OCRv5)** available as an optional on-demand download (SHA-256 verified, stored under `%LOCALAPPDATA%\ScanStudio\paddleocr\`).
 - HP device status, capabilities, and ink information where supported.
 - Light/dark mode, Windows accent color, and German/English follow Windows automatically; window size and position (including Aero Snap) are persisted.
@@ -15,7 +15,7 @@ A native Windows desktop scanner app written in [Blood](https://github.com/anoma
 
 ## Build and run
 
-Requires Windows 10/11 x64, [Blood](https://github.com/anomalyco/blood), Clang 16+ / `lld-link`, and Visual Studio C++ Build Tools + Windows SDK. No .NET SDK or runtime is required.
+Requires Windows 10/11 x64, [Blood](https://github.com/anomalyco/blood), Clang 16+ / `lld-link`, and Visual Studio C++ Build Tools + Windows SDK.
 
 Open PowerShell in the repository folder and run:
 

@@ -21,6 +21,6 @@ Scan Studio does not bundle ONNX Runtime or OCR models. If you choose to downloa
 
 ## Operating system components
 
-On Windows, Scan Studio dynamically links built-in Windows OS libraries (Win32, Direct3D 12, DirectWrite, WIC, Winsock2, WinRT COM OCR, and the Universal C Runtime / MSVC runtime), which are provided by Windows and subject to Microsoft's Windows licensing terms. No .NET runtime, NuGet packages, or third-party OCR models are bundled.
+On Windows, Scan Studio dynamically links built-in Windows OS libraries (Win32, Direct3D 12, DirectWrite, WIC, Winsock2, WinRT COM OCR, and the Universal C Runtime / MSVC runtime), which are provided by Windows and subject to Microsoft's Windows licensing terms.
 
 Before distributing compiled binaries, collect the applicable license and notice texts from the pinned Blood revision and verify redistribution requirements for your target platform.

@@ -408,7 +408,7 @@ int64_t scan_win_mdns_discover(uint32_t timeout_ms, uint8_t *out_buf, size_t out
     return (int64_t)out_pos;
 }
 
-// ── Native Windows OCR via WinRT COM (Zero .NET!) ───────────────────────────
+// ── Windows OCR via WinRT COM ───────────────────────────────────────────────
 
 typedef struct { float X, Y, Width, Height; } WRect;
 
@@ -689,7 +689,7 @@ cleanup:
     return ret;
 }
 
-// ── Native Win32 WIC JPEG Decoder (handles HP DNL height=0 JPEGs, Zero .NET) ─
+// ── Win32 WIC JPEG Decoder (handles HP DNL height=0 JPEGs) ──────────────────
 
 int32_t scan_win_decode_jpeg_rgba(
     const uint8_t *jpeg, size_t jpeg_len,

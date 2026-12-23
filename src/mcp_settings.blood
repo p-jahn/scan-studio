@@ -58,7 +58,7 @@ pub fn load_mcp_settings(profile_dir: str) -> LocalMcpSettings needs { std.sys.F
         validate_mcp_settings(s)?
         return s
     }
-    // Compatibility with legacy C# PascalCase local-mcp.json (`Enabled`, `Port`, `BearerToken`).
+    // Also accept PascalCase local-mcp.json (`Enabled`, `Port`, `BearerToken`).
     let legacy = try { parse_legacy_mcp_json(raw)? } catch {
         _ => fail McpSettingsError { message: "Invalid local-mcp.json." }
     }
