@@ -1,0 +1,353 @@
+namespace scan_studio
+
+@derive(std.Json, Eq, Show)
+pub struct JobRecord {
+    pub id: str
+    pub kind: str
+    pub state: str
+    pub message: str
+    pub error: Option<str> = .None
+    pub progress_percent: Option<u32> = .None
+    pub result_json: Option<str> = .None
+    pub request_id: Option<str> = .None
+    pub signature: str = ""
+}
+
+pub struct ScanRequestCache {
+    pub request_id: str
+    pub result_json: str
+}
+
+pub struct SessionState {
+    pub profile_dir: str
+    pub export_dir: str
+    pub lang: Lang
+    pub doc: ScanDocument
+    pub device: Option<PrinterDevice> = .None
+    pub capabilities: Option<ScannerCapabilities> = .None
+    pub status: Option<DeviceStatus> = .None
+    pub connection_error: str = ""
+    pub message: str = ""
+    pub busy: bool = false
+    pub busy_kind: str = ""
+    pub progress_percent: Option<u32> = .None
+    pub scan_started_ms: u64 = 0u64
+    pub scan_expected_secs: Option<f64> = .None
+    pub quick_preview: Option<ScanPage> = .None
+    pub jobs: Vec<JobRecord> = []
+    pub scan_requests: Vec<ScanRequestCache> = []
+    pub next_page_seq: u64 = 1u64
+    pub next_job_seq: u64 = 1u64
+    pub next_doc_seq: u64 = 2u64
+}
+
+pub fn session_new(profile_dir: str, export_dir: str, lang: Lang) -> SessionState needs { std.sys.Fs } {
+    let dev = load_device(profile_dir)
+    SessionState {
+        profile_dir: profile_dir.clone()
+        export_dir: export_dir.clone()
+        lang: lang
+        doc: doc_new("doc-1")
+        device: dev
+        message: t(lang, "StartHint")
+    }
+}
+
+pub fn session_next_page_id(mut s: SessionState) -> str {
+    let id = "page-${s.next_page_seq}"
+    s.next_page_seq += 1u64
+    id
+}
+
+pub fn session_next_job_id(mut s: SessionState) -> str {
+    let id = "job-${s.next_job_seq}"
+    s.next_job_seq += 1u64
+    id
+}
+
+pub fn session_new_document(mut s: SessionState, discard: bool) fails { DocError } {
+    if s.busy {
+        fail DocError { message: "busy: Finish or cancel the current operation first." }
+    }
+    if (s.doc.dirty || doc_removed_count(s.doc) > 0u64) && !discard {
+        fail DocError { message: "confirmation_required: Set discard=true to confirm." }
+    }
+    let id = "doc-${s.next_doc_seq}"
+    s.next_doc_seq += 1u64
+    doc_reset(mut s.doc, id)
+    s.quick_preview = .None
+    s.scan_requests.clear()
+    s.message = t(s.lang, "NewDocumentHint")
+}
+
+pub fn session_default_ocr_lang(lang: Lang) -> str {
+    match lang {
+        .De => "de-DE"
+        .En => "en-US"
+    }
+}
+
+pub fn session_tick_progress(mut s: SessionState, now_ms: u64) {
+    if !s.busy { return }
+    let elapsed_ms = if now_ms >= s.scan_started_ms { now_ms - s.scan_started_ms } else { 0u64 }
+    let elapsed_s = elapsed_ms.to_f64() / 1000.0
+    if s.busy_kind == "scan" {
+        if s.scan_expected_secs is .Some(exp) && exp > 0.2 {
+            let pct = (elapsed_s / exp * 100.0).to_u64().to_u32()
+            s.progress_percent = .Some(std.num.min<u32>(95u32, pct))
+            return
+        }
+    }
+    // Smooth pulsing progress when duration is unknown (OCR, export, or unknown scanner model).
+    let cycle = ((elapsed_ms / 60u64) % 90u64).to_u32() + 5u32
+    s.progress_percent = .Some(cycle)
+}
+
+/// Probes the currently configured device (non-destructive) and updates capabilities/status.
+pub fn session_probe_device(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+) needs { http.Client, std.sys.Fs } {
+    let target: Option<(PrinterDevice, Lang, bool)> = std.sync.Shared.with_mutex(shared, { s =>
+        if s.busy { return .None }
+        if s.device is .Some(d) {
+            .Some((d.clone(), s.lang, s.capabilities is .None))
+        } else {
+            .None
+        }
+    })
+    let .Some((selected, lang, reconnecting)) = target else { return }
+
+    let cap_res = try get_capabilities(selected.address, 2_500u64)
+    match cap_res {
+        .Ok(caps) => {
+            if selected.uuid is .Some(su) && caps.uuid is .Some(cu) && su != cu {
+                std.sync.Shared.with_mutex(shared, { mut s =>
+                    if !s.busy {
+                        s.capabilities = .None
+                        s.status = .None
+                        s.connection_error = "The device at this address is not the saved device."
+                    }
+                })
+                return
+            }
+            let updated_dev = PrinterDevice { name: caps.model.clone(), address: selected.address.clone(), uuid: caps.uuid.clone() }
+            let st: Option<DeviceStatus> = if reconnecting {
+                match try get_device_status(selected.address, lang, 2_500u64) {
+                    .Ok(v) => .Some(v)
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+            let profile_to_save: Option<str> = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.busy { return .None }
+                let changed = if s.device is .Some(cur) { cur != updated_dev } else { true }
+                s.capabilities = .Some(caps.clone())
+                s.device = .Some(updated_dev.clone())
+                s.connection_error = ""
+                if st is .Some(ds) { s.status = .Some(ds) }
+                if changed { .Some(s.profile_dir.clone()) } else { .None }
+            })
+            if profile_to_save is .Some(dir) {
+                let _ = try save_device(dir, updated_dev)
+            }
+        }
+        .Err(err) => {
+            std.sync.Shared.with_mutex(shared, { mut s =>
+                if !s.busy {
+                    s.capabilities = .None
+                    s.status = .None
+                    s.connection_error = err.message.clone()
+                }
+            })
+        }
+    }
+}
+
+/// Runs a single scan synchronously (meant to be called on a worker thread) and updates SessionState.
+pub fn session_run_scan(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    settings: ScanSettings,
+    cancel: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> str needs { http.Client, std.sys.Clock, WinPlatform } fails { ScanError } {
+    let info_res: Result<(str, ScannerCapabilities, Lang), ScanError> = std.sync.Shared.with_mutex(shared, { mut s =>
+        if s.busy { return .Err(ScanError { message: "busy: Finish or cancel the current operation first." }) }
+        let .Some(dev) = s.device else { return .Err(ScanError { message: "device_offline: No configured device is online." }) }
+        let .Some(caps) = s.capabilities else { return .Err(ScanError { message: "device_offline: No configured device is online." }) }
+        s.busy = true
+        s.busy_kind = "scan"
+        s.progress_percent = .Some(2u32)
+        s.scan_started_ms = WinPlatform.monotonic_ms()
+        s.scan_expected_secs = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings.dpi, settings.color_mode, settings.a4, settings.preview)
+        s.message = if settings.preview { t(s.lang, "ScanningPreview") } else { "Scanning page at ${settings.dpi} DPI ..." }
+        .Ok((dev.address.clone(), caps.clone(), s.lang))
+    })
+    let (addr, caps, lang) = info_res?
+    let res = try scan_page_jpeg(addr, caps, settings, cancel)
+    match res {
+        .Ok(jpeg) => {
+            let page_id = std.sync.Shared.with_mutex(shared, { mut s => session_next_page_id(mut s) })
+            let page = try { page_from_jpeg(page_id, move jpeg, settings.dpi, settings.color_mode, session_default_ocr_lang(lang))? } catch {
+                _ => {
+                    std.sync.Shared.with_mutex(shared, { mut s =>
+                        s.busy = false
+                        s.busy_kind = ""
+                        s.progress_percent = .None
+                        s.message = "Failed to decode scanned JPEG."
+                    })
+                    fail ScanError { message: "Failed to decode scanned JPEG." }
+                }
+            }
+            let pid = page.id.clone()
+            std.sync.Shared.with_mutex(shared, { mut s =>
+                if settings.preview {
+                    s.quick_preview = .Some(move page)
+                    s.message = t(s.lang, "PreviewFinished")
+                } else {
+                    doc_add_page(mut s.doc, move page)
+                    let count = doc_active_count(s.doc)
+                    s.message = "Page ${count} added"
+                }
+                s.busy = false
+                s.busy_kind = ""
+                s.progress_percent = .Some(100u32)
+            })
+            pid
+        }
+        .Err(err) => {
+            let was_canceled = std.sync.Shared.with_mutex(cancel, { f => f })
+            std.sync.Shared.with_mutex(shared, { mut s =>
+                s.busy = false
+                s.busy_kind = ""
+                s.progress_percent = .None
+                s.message = if was_canceled { t(s.lang, "Canceled") } else { err.message.clone() }
+            })
+            fail err
+        }
+    }
+}
+
+/// Runs OCR (Windows native WinRT COM or on-demand PaddleOCR) on a single active page in SessionState.
+pub fn session_run_ocr_page(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    page_id: str,
+) -> u64 needs { WinPlatform } fails { OcrError } {
+    let snap: Option<(str, Vec<u8>, ImageAdjustments, OcrBackend, str)> = std.sync.Shared.with_mutex(shared, { s =>
+        let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return .None }
+        let p = s.doc.pages[idx]
+        .Some((s.profile_dir.clone(), p.jpeg.clone(), p.adjustments, p.ocr_backend, p.ocr_language.clone()))
+    })
+    let .Some((profile_dir, jpeg, adj, backend, ocr_lang)) = snap else {
+        fail OcrError { message: "page_not_found: The page is not in this document." }
+    }
+    let (decoded, orig_w, orig_h) = try { decode_jpeg_with_fallback(jpeg.view_of(), 2600u32)? } catch {
+        _ => fail OcrError { message: "Failed to decode page image for OCR." }
+    }
+    let adjusted = apply_adjustments_rgba(decoded, adj)
+    let result = match backend {
+        .Windows => recognize_rgba_windows(adjusted, orig_w, orig_h, ocr_lang, adj)?
+        .Paddle => recognize_rgba_paddle(profile_dir, adjusted, orig_w, orig_h, adj)?
+    }
+    let count = result.words.len()
+    std.sync.Shared.with_mutex(shared, { mut s =>
+        if doc_find_index(s.doc, page_id, false) is .Some(idx) {
+            if s.doc.pages[idx].adjustments == adj && s.doc.pages[idx].ocr_backend == backend && s.doc.pages[idx].ocr_language == ocr_lang {
+                s.doc.pages[idx].ocr = .Some(result)
+            }
+        }
+    })
+    count
+}
+
+/// Exports active pages (or selected `page_ids`) to a PDF file, running missing OCR first when `include_ocr` is true.
+pub fn session_export_pdf(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    path: str,
+    include_ocr: bool,
+    overwrite: bool,
+) -> (u64, u64) needs { WinPlatform, std.sys.Fs } fails { PdfExportError } {
+    let active_res: Result<Vec<str>, PdfExportError> = std.sync.Shared.with_mutex(shared, { mut s =>
+        if s.busy { return .Err(PdfExportError { message: "busy: Finish or cancel the current operation first." }) }
+        let ids = doc_active_ids(s.doc)
+        if ids.is_empty() { return .Err(PdfExportError { message: "The document does not contain any pages yet." }) }
+        s.busy = true
+        s.busy_kind = "export"
+        s.scan_started_ms = WinPlatform.monotonic_ms()
+        s.scan_expected_secs = .None
+        s.progress_percent = .Some(10u32)
+        s.message = t(s.lang, "SavingPdf")
+        .Ok(ids)
+    })
+    let active_ids = active_res?
+
+    if include_ocr {
+        for i in 0..active_ids.len() {
+            let pid = active_ids[i].clone()
+            let needs_ocr = std.sync.Shared.with_mutex(shared, { mut s =>
+                s.message = "OCR · page ${i + 1u64} / ${active_ids.len()} ..."
+                if doc_find_index(s.doc, pid, false) is .Some(idx) {
+                    s.doc.pages[idx].ocr is .None
+                } else {
+                    false
+                }
+            })
+            if needs_ocr {
+                let r = try session_run_ocr_page(shared, pid)
+                if r is .Err(e) {
+                    std.sync.Shared.with_mutex(shared, { mut s =>
+                        s.busy = false
+                        s.busy_kind = ""
+                        s.message = e.message.clone()
+                    })
+                    fail PdfExportError { message: e.message }
+                }
+            }
+        }
+    }
+
+    let inputs: Vec<PdfPageInput> = std.sync.Shared.with_mutex(shared, { s =>
+        let list: Vec<PdfPageInput> = []
+        for p in s.doc.pages {
+            if p.removed { continue }
+            let jpg = try { export_page_jpeg(p.jpeg.view_of(), p.adjustments, 92u32)? } catch {
+                _ => p.jpeg.clone()
+            }
+            let words: Vec<RecognizedWord> = if include_ocr && p.ocr is .Some(o) {
+                o.words.clone()
+            } else {
+                []
+            }
+            list.push(PdfPageInput {
+                jpeg: jpg
+                pixel_width: p.pixel_width
+                pixel_height: p.pixel_height
+                dpi: p.dpi
+                rotation: p.rotation
+                words: words
+            })
+        }
+        list
+    })
+
+    let page_count = inputs.len()
+    let save_res = try save_pdf_file(path, "Scan Studio", inputs.view_of(), include_ocr, overwrite)
+    match save_res {
+        .Ok(words) => {
+            std.sync.Shared.with_mutex(shared, { mut s =>
+                doc_mark_saved(mut s.doc)
+                s.busy = false
+                s.busy_kind = ""
+                s.message = "${page_count} page(s) saved: ${path}"
+            })
+            (page_count, words)
+        }
+        .Err(err) => {
+            std.sync.Shared.with_mutex(shared, { mut s =>
+                s.busy = false
+                s.busy_kind = ""
+                s.message = err.message.clone()
+            })
+            fail err
+        }
+    }
+}

@@ -1,9 +1,5 @@
-bin/
-obj/
-.vs/
-TestResults/
+.blood/
 dist/
-*.user
 /.amp/in/
 # Real scanned documents stay local and must not be committed.
 /fixtures/local/

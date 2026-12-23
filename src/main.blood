@@ -1,0 +1,786 @@
+namespace scan_studio
+
+priv fn run_cli_paddle_test(jpg_path: str) -> u8 needs { std.sys.Host, WinPlatform } {
+    let profile = default_profile_dir()
+    if !paddle_is_installed(profile) {
+        let _ = try std.sys.Stdio.write_out("Downloading and verifying PaddleOCR...\n")
+        match try install_paddle_ocr(profile) {
+            .Ok(_) => { let _ = try std.sys.Stdio.write_out("PaddleOCR installed.\n") }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Install failed: ${e.message}")
+                return 1u8
+            }
+        }
+    }
+    let jpeg = try { std.sys.Fs.read(jpg_path)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to read ${jpg_path}")
+            return 1u8
+        }
+    }
+    let (img, ow, oh) = try { decode_jpeg_with_fallback(jpeg.view_of(), 2048u32)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to decode JPEG")
+            return 1u8
+        }
+    }
+    match try recognize_rgba_paddle(profile, img, ow, oh, ImageAdjustments {}) {
+        .Ok(res) => {
+            let _ = try std.sys.Stdio.write_out("PaddleOCR recognized ${res.words.len()} word(s) on ${ow}x${oh}\n")
+            let lim = std.num.min<u64>(20u64, res.words.len())
+            for i in 0..lim {
+                let w = res.words[i]
+                let _ = try std.sys.Stdio.write_out("  [${w.bounds.x}, ${w.bounds.y}, ${w.bounds.width}x${w.bounds.height}] ${w.text}\n")
+            }
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("PaddleOCR failed: ${e.message}")
+            1u8
+        }
+    }
+}
+
+priv fn run_cli_scan_test(out_pdf: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
+    let lang: Lang = if detect_german() { .De } else { .En }
+    let profile = default_profile_dir()
+    let export_dir = default_export_dir()
+    let sess = session_new(profile, export_dir, lang)
+    let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move cancel)
+
+    // Discover if no saved device or probe saved device first
+    let has_saved = std.sync.Shared.with_mutex(shared, { s => s.device is .Some(_) })
+    if has_saved {
+        session_probe_device(shared)
+    }
+    let online = std.sync.Shared.with_mutex(shared, { s => s.capabilities is .Some(_) })
+    if !online {
+        let _ = try std.sys.Stdio.write_out("Discovering eSCL scanners via mDNS...\n")
+        let found = discover_printers(3000u32)
+        if found.is_empty() {
+            std.sys.Stdio.eprintln("No eSCL scanner found on the local network.")
+            return 1u8
+        }
+        let dev = found[0u64].clone()
+        let _ = try std.sys.Stdio.write_out("Found: ${dev.name} at ${dev.address}\n")
+        std.sync.Shared.with_mutex(shared, { mut s => s.device = .Some(dev) })
+        session_probe_device(shared)
+    }
+
+    let info_line = std.sync.Shared.with_mutex(shared, { s =>
+        let m = if s.capabilities is .Some(c) { "${c.model} (${c.max_width}x${c.max_height})" } else { "offline" }
+        let st = if s.status is .Some(d) { "printer=${d.printer} scanner=${d.scanner} ink=${d.ink}" } else { "no-status" }
+        "Device: ${m} | ${st}\n"
+    })
+    let _ = try std.sys.Stdio.write_out(info_line)
+
+    let _ = try std.sys.Stdio.write_out("Starting 75 DPI RGB24 A4 scan...\n")
+    let scan_res = try session_run_scan(shared, ScanSettings { dpi: 75u32, color_mode: "RGB24", a4: true, preview: false }, cancel)
+    let page_id = match scan_res {
+        .Ok(pid) => pid
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Scan failed: ${e.message}")
+            return 1u8
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("Scanned page ${page_id}. Running Windows OCR...\n")
+    let ocr_words: u64 = match try session_run_ocr_page(shared, page_id) {
+        .Ok(n) => n
+        .Err(e) => {
+            std.sys.Stdio.eprintln("OCR warning: ${e.message}")
+            0u64
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("OCR recognized ${ocr_words} word(s). Exporting PDF to ${out_pdf}...\n")
+    match try session_export_pdf(shared, out_pdf, ocr_words > 0u64, true) {
+        .Ok((pages, words)) => {
+            let _ = try std.sys.Stdio.write_out("SUCCESS: Saved ${pages} page(s), ${words} OCR word(s) to ${out_pdf}\n")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("PDF export failed: ${e.message}")
+            1u8
+        }
+    }
+}
+
+priv fn bg_worker_loop(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    cancel: std.sync.Shared<std.sync.Mutex<bool>>,
+    cmd_ch: std.sync.Channel<BgCmd>,
+    ev_sink: std.sync.Sink<BgEvent>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, WinPlatform } {
+    provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+        loop {
+            let cmd = try { cmd_ch.recv()? } catch { _ => break }
+            match cmd {
+                .Shutdown => break
+                .Probe => {
+                    session_probe_device(shared)
+                    let _ = ev_sink.try_send(.StatusUpdated)
+                }
+                .Discover => {
+                    let devs = discover_printers(3000u32)
+                    let _ = ev_sink.try_send(.Discovered { devices: devs, error: .None })
+                }
+                .RefreshStatus => {
+                    session_probe_device(shared)
+                    let _ = ev_sink.try_send(.StatusUpdated)
+                }
+                .Scan { settings } => {
+                    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
+                    let _ = try session_run_scan(shared, settings, cancel)
+                    let _ = ev_sink.try_send(.PreviewUpdated)
+                }
+                .OcrPage { page_id } => {
+                    match try session_run_ocr_page(shared, page_id) {
+                        .Ok(_) => { let _ = ev_sink.try_send(.PreviewUpdated) }
+                        .Err(e) => {
+                            std.sync.Shared.with_mutex(shared, { mut ss => ss.message = e.message.clone() })
+                            let _ = ev_sink.try_send(.StatusUpdated)
+                        }
+                    }
+                }
+                .InstallPaddle => {
+                    let pdir = std.sync.Shared.with_mutex(shared, { mut ss =>
+                        ss.busy = true
+                        ss.busy_kind = "download"
+                        ss.scan_started_ms = WinPlatform.monotonic_ms()
+                        ss.scan_expected_secs = .None
+                        ss.progress_percent = .Some(10u32)
+                        ss.message = "Downloading PaddleOCR (ONNX Runtime + PP-OCRv5 models) ..."
+                        ss.profile_dir.clone()
+                    })
+                    match try install_paddle_ocr(pdir) {
+                        .Ok(_) => {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                ss.busy = false
+                                ss.busy_kind = ""
+                                ss.progress_percent = .Some(100u32)
+                                ss.message = "PaddleOCR installed."
+                            })
+                            let _ = ev_sink.try_send(.PaddleInstalled { ok: true, error: .None })
+                        }
+                        .Err(e) => {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                ss.busy = false
+                                ss.busy_kind = ""
+                                ss.progress_percent = .None
+                                ss.message = e.message.clone()
+                            })
+                            let _ = ev_sink.try_send(.PaddleInstalled { ok: false, error: .Some(e.message) })
+                        }
+                    }
+                }
+                .ExportPdf { path, include_ocr } => {
+                    let _ = try session_export_pdf(shared, path, include_ocr, true)
+                    let _ = ev_sink.try_send(.StatusUpdated)
+                }
+            }
+        }
+    }
+}
+
+priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.WindowHost, std.tasks.Tasks } {
+    let lang: Lang = if detect_german() { .De } else { .En }
+    let dark = detect_dark_mode()
+    let profile = default_profile_dir()
+    let export_dir = default_export_dir()
+
+    let mutex_name = std.bytes.of_str("Local\\ScanStudio-Blood")
+    if WinPlatform.single_instance(mutex_name.view_of()) == 0i32 {
+        return 0u8
+    }
+
+    let open_lbl_b = std.bytes.of_str(t(lang, "TrayOpen"))
+    let quit_lbl_b = std.bytes.of_str(t(lang, "TrayQuit"))
+    let _ = WinPlatform.tray_init(open_lbl_b.view_of(), quit_lbl_b.view_of())
+    defer { let _ = WinPlatform.tray_destroy() }
+
+    let sess = session_new(profile, export_dir, lang)
+    let has_initial_dev = sess.device is .Some(_)
+    let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+
+    let mcp_cfg = match try load_mcp_settings(profile) {
+        .Ok(c) => c
+        .Err(_) => LocalMcpSettings { enabled: false, port: 52743u16, bearer_token: generate_bearer_token() }
+    }
+    let mcp_stat = if mcp_cfg.enabled { "MCP: http://127.0.0.1:${mcp_cfg.port}/mcp" } else { t(lang, "McpStopped") }
+
+    let ui_state = UiState {
+        lang: lang
+        dark: dark
+        accent_rgb: WinPlatform.accent_rgb()
+        hidden_in_tray: start_hidden
+        picker_open: !has_initial_dev
+        picker_auto_select: !has_initial_dev
+        picker_status: if !has_initial_dev { t(lang, "Searching") } else { "" }
+        mcp_settings: mcp_cfg
+        mcp_status: mcp_stat
+        paddle_installed: paddle_is_installed(profile)
+        exe_path: current_exe_path()
+    }
+    sync_ui_from_session(mut ui_state, shared)
+
+    let cmd_ch = std.sync.Channel.new<BgCmd>(32u64)
+    let cmd_sink = cmd_ch.sink()
+    let ev_ch = std.sync.Channel.new<BgEvent>(32u64)
+    let ev_sink = ev_ch.sink()
+
+    if has_initial_dev {
+        let _ = cmd_sink.try_send(.Probe)
+    } else {
+        ui_state.picker_searching = true
+        let _ = cmd_sink.try_send(.Discover)
+    }
+
+    let r = ui.app.Runner.open<WinId, UiMsg>()
+    defer r.close()
+
+    let saved_geom = load_window_geometry(profile)
+    let last_geom = saved_geom
+    let geom_restored = false
+
+    let cancel_shared = std.sync.Shared.new_mutex<bool>(false)
+    let mcp_ctrl = std.sync.Shared.new_mutex<McpControl>(McpControl {
+        enabled: ui_state.mcp_settings.enabled
+        port: ui_state.mcp_settings.port
+        bearer_token: ui_state.mcp_settings.bearer_token.clone()
+        shutdown: false
+    })
+
+    scope {
+        let worker = fork {
+            let shared_bg = shared.share()
+            let cancel_bg = cancel_shared.share()
+            defer std.sync.Shared.release_mutex(move shared_bg)
+            defer std.sync.Shared.release_mutex(move cancel_bg)
+            bg_worker_loop(shared_bg, cancel_bg, cmd_ch, ev_sink)
+        }
+        let mcp_worker = fork {
+            let shared_mcp = shared.share()
+            let cancel_mcp = cancel_shared.share()
+            let ctrl_mcp = mcp_ctrl.share()
+            defer std.sync.Shared.release_mutex(move shared_mcp)
+            defer std.sync.Shared.release_mutex(move cancel_mcp)
+            defer std.sync.Shared.release_mutex(move ctrl_mcp)
+            run_mcp_server_loop(shared_mcp, cancel_mcp, ctrl_mcp)
+        }
+
+        let theme_tok = ui_theme_token(dark)
+        let icon_applied = false
+        let need_bring_to_front = false
+        let auto_ocr_sent_key = ""
+        let img_key = ui.key("window_stack").child("root").child("scan_tab").child("scan_cols").child("center_panel").child("prev_frame").child("scan_img")
+        while r.next(
+            mut ui_state,
+            { s, mut sh =>
+                let title = if s.doc_dirty { "Scan Studio •" } else { "Scan Studio" }
+                let spec = ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.app.Size { w: 1160.0, h: 780.0 }
+                        close: .Ask
+                        visible: !s.hidden_in_tray
+                    }
+                    theme: theme_tok
+                }
+                sh.window_with(.Main, title, spec)
+                sh.on_close(.HideToTray)
+                sh.every("poll", std.time.millis(30i64), .PollTick)
+                sh.every("probe", std.time.millis(3000i64), .ProbeTick)
+            },
+            draw_app,
+            { mut s, move msg, mut cmds =>
+                match move msg {
+                    .SelectTab(i) => s.tab = i
+                    .OpenPicker => {
+                        s.picker_open = true
+                        s.picker_auto_select = false
+                        s.picker_searching = true
+                        s.picker_status = t(s.lang, "Searching")
+                        s.manual_addr = if s.has_device { s.device_addr.clone() } else { "" }
+                        s.discovered.clear()
+                        s.picker_sel = .None
+                        let _ = cmd_sink.try_send(.Discover)
+                    }
+                    .ClosePicker => s.picker_open = false
+                    .SearchDevices => {
+                        s.picker_searching = true
+                        s.picker_status = t(s.lang, "Searching")
+                        s.discovered.clear()
+                        s.picker_sel = .None
+                        let _ = cmd_sink.try_send(.Discover)
+                    }
+                    .SelectDiscovered(i) => s.picker_sel = .Some(i)
+                    .UseDiscovered => {
+                        if s.picker_sel is .Some(i) && i < s.discovered.len() {
+                            let dev = s.discovered[i].clone()
+                            let _ = try save_device(profile, dev.clone())
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                ss.device = .Some(dev)
+                                ss.capabilities = .None
+                                ss.status = .None
+                            })
+                            s.picker_open = false
+                            let _ = cmd_sink.try_send(.Probe)
+                        }
+                    }
+                    .ManualAddrChanged(txt) => s.manual_addr = txt
+                    .ApplyManualAddr => {
+                        let raw = s.manual_addr.trim()
+                        let with_scheme = if raw.contains("://") { raw } else { "http://${raw}" }
+                        match try normalize_address(with_scheme) {
+                            .Ok(addr) => {
+                                let dev = PrinterDevice { name: "", address: addr, uuid: .None }
+                                let _ = try save_device(profile, dev.clone())
+                                std.sync.Shared.with_mutex(shared, { mut ss =>
+                                    ss.device = .Some(dev)
+                                    ss.capabilities = .None
+                                    ss.status = .None
+                                })
+                                s.picker_open = false
+                                let _ = cmd_sink.try_send(.Probe)
+                            }
+                            .Err(e) => s.picker_status = e.message
+                        }
+                    }
+                    .PickDpi(i) => s.selected_dpi_idx = i
+                    .PickColor(i) => s.selected_color_idx = i
+                    .PickArea(i) => s.selected_area_idx = i
+                    .StartPreview => {
+                        let desired = if s.selected_color_idx == 0u64 { "RGB24" } else { "Grayscale8" }
+                        let cm = if s.caps_color_modes.contains(desired) { desired } else { s.caps_color_modes.get_cloned(0u64) ?? "RGB24" }
+                        let a4 = s.selected_area_idx == 0u64
+                        let _ = cmd_sink.try_send(.Scan { settings: ScanSettings { dpi: 75u32, color_mode: cm, a4: a4, preview: true } })
+                        s.showing_preview = true
+                    }
+                    .StartScan => {
+                        let dpi = s.caps_resolutions.get_cloned(s.selected_dpi_idx) ?? 300u32
+                        let desired = if s.selected_color_idx == 0u64 { "RGB24" } else { "Grayscale8" }
+                        let cm = if s.caps_color_modes.contains(desired) { desired } else { s.caps_color_modes.get_cloned(0u64) ?? "RGB24" }
+                        let a4 = s.selected_area_idx == 0u64
+                        let _ = cmd_sink.try_send(.Scan { settings: ScanSettings { dpi: dpi, color_mode: cm, a4: a4, preview: false } })
+                    }
+                    .CancelOp => {
+                        std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })
+                        std.sync.Shared.with_mutex(shared, { mut ss => ss.message = t(ss.lang, "Canceled") })
+                    }
+                    .SelectPage(i) => {
+                        if i < s.active_pages.len() {
+                            s.showing_preview = false
+                            s.selected_page_id = .Some(s.active_pages[i].id.clone())
+                        }
+                    }
+                    .RotatePage => {
+                        if s.selected_page_id is .Some(sid) && !s.showing_preview {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if !ss.busy && doc_find_index(ss.doc, sid, false) is .Some(idx) {
+                                    ss.doc.pages[idx].rotation = (ss.doc.pages[idx].rotation + 90u32) % 360u32
+                                    doc_touch(mut ss.doc)
+                                }
+                            })
+                        }
+                    }
+                    .MovePageUp => {
+                        if s.selected_page_id is .Some(sid) {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                let ids = doc_active_ids(ss.doc)
+                                let pos: Option<u64> = .None
+                                for i in 0..ids.len() { if ids[i] == sid { pos = .Some(i) } }
+                                if pos is .Some(i) && i > 0u64 {
+                                    let tmp = ids[i - 1u64].clone()
+                                    ids[i - 1u64] = ids[i].clone()
+                                    ids[i] = tmp
+                                    let _ = try doc_reorder_active(mut ss.doc, ids.view_of())
+                                }
+                            })
+                        }
+                    }
+                    .MovePageDown => {
+                        if s.selected_page_id is .Some(sid) {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                let ids = doc_active_ids(ss.doc)
+                                let pos: Option<u64> = .None
+                                for i in 0..ids.len() { if ids[i] == sid { pos = .Some(i) } }
+                                if pos is .Some(i) && i + 1u64 < ids.len() {
+                                    let tmp = ids[i + 1u64].clone()
+                                    ids[i + 1u64] = ids[i].clone()
+                                    ids[i] = tmp
+                                    let _ = try doc_reorder_active(mut ss.doc, ids.view_of())
+                                }
+                            })
+                        }
+                    }
+                    .DeletePage => {
+                        if s.selected_page_id is .Some(sid) {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                let _ = try doc_remove_pages(mut ss.doc, [sid.clone()])
+                            })
+                        }
+                    }
+                    .ToggleRemovedList => s.show_removed = !s.show_removed
+                    .RestorePage(pid) => {
+                        std.sync.Shared.with_mutex(shared, { mut ss =>
+                            let _ = try doc_restore_pages(mut ss.doc, [pid.clone()])
+                        })
+                        s.selected_page_id = .Some(pid)
+                    }
+                    .NewDoc => {
+                        if s.doc_dirty || !s.removed_pages.is_empty() {
+                            if !confirm_dialog("Scan Studio", t(s.lang, "ConfirmDiscard")) {
+                                sync_ui_from_session(mut s, shared)
+                                return
+                            }
+                        }
+                        std.sync.Shared.with_mutex(shared, { mut ss =>
+                            let _ = try session_new_document(mut ss, true)
+                        })
+                        s.showing_preview = false
+                        s.selected_page_id = .None
+                    }
+                    .SavePdf => {
+                        let _ = try std.sys.Fs.make_dir_all(export_dir)
+                        let def_name = default_timestamp_pdf_name()
+                        if show_save_pdf_dialog(export_dir, def_name, t(s.lang, "SavePdfTitle")) is .Some(path) {
+                            let _ = cmd_sink.try_send(.ExportPdf { path: path, include_ocr: s.ocr_enabled })
+                        }
+                    }
+                    .SetBrightness(v) => update_page_adj(shared, s.selected_page_id, .Some(v.to_i64().to_i32()), .None, .None)
+                    .SetContrast(v) => update_page_adj(shared, s.selected_page_id, .None, .Some(v.to_i64().to_i32()), .None)
+                    .SetSaturation(v) => update_page_adj(shared, s.selected_page_id, .None, .None, .Some(v.to_i64().to_i32()))
+                    .ResetCorrections => update_page_adj(shared, s.selected_page_id, .Some(0i32), .Some(0i32), .Some(0i32))
+                    .ToggleOcr => {
+                        std.sync.Shared.with_mutex(shared, { mut ss =>
+                            ss.doc.ocr_enabled = !ss.doc.ocr_enabled
+                            doc_touch(mut ss.doc)
+                        })
+                    }
+                    .PickOcrBackend(i) => {
+                        let next_b: OcrBackend = if i == 1u64 { .Paddle } else { .Windows }
+                        if s.selected_page_id is .Some(sid) {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if doc_find_index(ss.doc, sid, false) is .Some(idx) {
+                                    ss.doc.pages[idx].ocr_backend = next_b
+                                    ss.doc.pages[idx].ocr = .None
+                                    doc_touch(mut ss.doc)
+                                }
+                            })
+                        }
+                    }
+                    .PickOcrLang(i) => {
+                        let next_l = if i == 0u64 { "de-DE" } else { "en-US" }
+                        if s.selected_page_id is .Some(sid) {
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                if doc_find_index(ss.doc, sid, false) is .Some(idx) {
+                                    ss.doc.pages[idx].ocr_language = next_l
+                                    ss.doc.pages[idx].ocr = .None
+                                    doc_touch(mut ss.doc)
+                                }
+                            })
+                        }
+                    }
+                    .DownloadPaddle => {
+                        if !s.paddle_downloading && !s.busy {
+                            s.paddle_downloading = true
+                            s.paddle_error = ""
+                            let _ = cmd_sink.try_send(.InstallPaddle)
+                        }
+                    }
+                    .RunOcrNow => {
+                        if s.selected_page_id is .Some(sid) {
+                            auto_ocr_sent_key = "manual"
+                            let _ = cmd_sink.try_send(.OcrPage { page_id: sid.clone() })
+                        }
+                    }
+                    .RefreshStatus => {
+                        let _ = cmd_sink.try_send(.RefreshStatus)
+                    }
+                    .ToggleMcp => {
+                        s.mcp_settings.enabled = !s.mcp_settings.enabled
+                        let _ = try save_mcp_settings(profile, s.mcp_settings)
+                        std.sync.Shared.with_mutex(mcp_ctrl, { mut c =>
+                            c.enabled = s.mcp_settings.enabled
+                            c.port = s.mcp_settings.port
+                            c.bearer_token = s.mcp_settings.bearer_token.clone()
+                        })
+                        s.mcp_status = if s.mcp_settings.enabled { "MCP: http://127.0.0.1:${s.mcp_settings.port}/mcp" } else { t(s.lang, "McpStopped") }
+                    }
+                    .PickMcpTransport(i) => s.mcp_transport_idx = i
+                    .CopyMcpConfig => {
+                        let cfg = format_mcp_client_config(s.mcp_settings, s.exe_path, s.mcp_transport_idx == 1u64)
+                        if copy_to_clipboard(cfg) {
+                            s.mcp_status = t(s.lang, "McpCopied")
+                        }
+                    }
+                    .ProbeTick => {
+                        s.accent_rgb = WinPlatform.accent_rgb()
+                        s.dark = detect_dark_mode()
+                        if !s.busy && s.has_device {
+                            let _ = cmd_sink.try_send(.Probe)
+                        }
+                    }
+                    .PollTick => {
+                        let tray_act = WinPlatform.tray_poll()
+                        if tray_act == 1i32 {
+                            s.hidden_in_tray = false
+                            need_bring_to_front = true
+                        } else if tray_act == 2i32 {
+                            let ok_quit = if s.busy {
+                                s.hidden_in_tray = false
+                                let _ = WinPlatform.bring_to_front()
+                                confirm_dialog("Scan Studio", t(s.lang, "QuitBusy"))
+                            } else if s.doc_dirty || !s.removed_pages.is_empty() {
+                                s.hidden_in_tray = false
+                                let _ = WinPlatform.bring_to_front()
+                                confirm_dialog("Scan Studio", t(s.lang, "ConfirmDiscard"))
+                            } else {
+                                true
+                            }
+                            if ok_quit {
+                                cmds.quit()
+                            }
+                        }
+                        let now_ms = WinPlatform.monotonic_ms()
+                        std.sync.Shared.with_mutex(shared, { mut ss => session_tick_progress(mut ss, now_ms) })
+                        update_ocr_hover(mut s, shared)
+                        loop {
+                            match ev_ch.try_recv() {
+                                .Ok(ev) => match ev {
+                                    .Discovered { devices, error } => {
+                                        s.picker_searching = false
+                                        s.discovered = devices
+                                        if error is .Some(err) {
+                                            s.picker_status = err
+                                        } else if s.discovered.is_empty() {
+                                            s.picker_status = t(s.lang, "NoDevicesFound")
+                                        } else if s.discovered.len() == 1u64 && s.picker_auto_select {
+                                            let dev = s.discovered[0u64].clone()
+                                            let _ = try save_device(profile, dev.clone())
+                                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                                ss.device = .Some(dev)
+                                                ss.capabilities = .None
+                                                ss.status = .None
+                                            })
+                                            s.picker_open = false
+                                            s.picker_auto_select = false
+                                            let _ = cmd_sink.try_send(.Probe)
+                                        } else {
+                                            s.picker_status = "${s.discovered.len()} device(s) found."
+                                            s.picker_sel = .Some(0u64)
+                                        }
+                                    }
+                                    .PaddleInstalled { ok, error } => {
+                                        s.paddle_downloading = false
+                                        s.paddle_installed = ok
+                                        s.paddle_error = error ?? ""
+                                        if ok { auto_ocr_sent_key = "" }
+                                    }
+                                    .PreviewUpdated => s.preview_dirty = true
+                                    .StatusUpdated => {}
+                                    .ErrorMsg { text } => s.status_msg = text
+                                }
+                                .Err(_) => break
+                            }
+                        }
+                    }
+                    .HideToTray => {
+                        save_window_geometry(profile, last_geom)
+                        s.hidden_in_tray = true
+                        s.hovered_ocr_word = ""
+                    }
+                    .Quit => cmds.quit()
+                }
+                sync_ui_from_session(mut s, shared)
+                // Auto-run local OCR on newly scanned/selected pages when enabled and ready.
+                let backend_ready = (s.cur_ocr_backend is .Windows) || s.paddle_installed
+                if !s.busy && s.ocr_enabled && s.cur_ocr_missing && backend_ready {
+                    if s.selected_page_id is .Some(sid) {
+                        let b_tag = if s.cur_ocr_backend is .Paddle { "paddle" } else { s.cur_ocr_lang }
+                        let req_key = "${sid}:${b_tag}:${s.cur_brightness}:${s.cur_contrast}:${s.cur_saturation}"
+                        if req_key != auto_ocr_sent_key {
+                            auto_ocr_sent_key = req_key
+                            let _ = cmd_sink.try_send(.OcrPage { page_id: sid.clone() })
+                        }
+                    }
+                }
+            },
+        ) {
+            if need_bring_to_front && !ui_state.hidden_in_tray {
+                if WinPlatform.bring_to_front() != 0i32 {
+                    need_bring_to_front = false
+                }
+            }
+            if !icon_applied && !ui_state.hidden_in_tray && WinPlatform.apply_icon() != 0i32 {
+                icon_applied = true
+            }
+            if !geom_restored && !ui_state.hidden_in_tray && WinPlatform.restore_window_rect(saved_geom.x, saved_geom.y, saved_geom.width, saved_geom.height, if saved_geom.maximized { 1i32 } else { 0i32 }) != 0i32 {
+                geom_restored = true
+            }
+            if !ui_state.hidden_in_tray {
+                let gx: i32 = 0i32
+                let gy: i32 = 0i32
+                let gw: i32 = 0i32
+                let gh: i32 = 0i32
+                let gmax: i32 = 0i32
+                if WinPlatform.get_window_rect(mut gx, mut gy, mut gw, mut gh, mut gmax) != 0i32 {
+                    last_geom = WindowGeometry { x: gx, y: gy, width: gw, height: gh, maximized: gmax != 0i32 }
+                }
+            }
+            if r.find_slot(.Main) is .Some(ix) {
+                if r.take_slot(ix) is .Some(slot) {
+                    if slot.session.scene.rect_of(img_key) is .Some(rect) {
+                        ui_state.img_rect_x = rect.x
+                        ui_state.img_rect_y = rect.y
+                        ui_state.img_rect_w = rect.w
+                        ui_state.img_rect_h = rect.h
+                    }
+                    r.restore_slot(ix, move slot)
+                }
+            }
+            if ui_state.preview_dirty {
+                let _ = r.with_window(.Main, { mut win =>
+                    upload_preview_if_needed(mut ui_state, shared, mut win)
+                })
+                r.invalidate(.Main)
+            }
+        }
+
+        save_window_geometry(profile, last_geom)
+
+        std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })
+        std.sync.Shared.with_mutex(mcp_ctrl, { mut c => c.shutdown = true })
+        let _ = cmd_sink.try_send(.Shutdown)
+        std.sync.Sink.close(cmd_sink)
+        let _ = std.tasks.Task.join_ok(move worker)
+        let _ = std.tasks.Task.join_ok(move mcp_worker)
+    }
+
+    std.sync.Shared.release_mutex(move cancel_shared)
+    std.sync.Shared.release_mutex(move mcp_ctrl)
+    std.sync.Sink.release(move cmd_sink)
+    std.sync.Sink.release(move ev_sink)
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.release(move ev_ch)
+    std.sync.Shared.release_mutex(move shared)
+    0u8
+}
+
+priv fn update_ocr_hover(
+    mut s: UiState,
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+) needs { WinPlatform } {
+    if s.hidden_in_tray || s.tab != 0u64 || s.picker_open || s.showing_preview || !s.ocr_enabled || s.img_rect_w <= 1.0 || s.img_rect_h <= 1.0 {
+        s.hovered_ocr_word = ""
+        return
+    }
+    let .Some(sid) = s.selected_page_id else {
+        s.hovered_ocr_word = ""
+        return
+    }
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let win_w: f32 = 0.0
+    let win_h: f32 = 0.0
+    if WinPlatform.cursor_in_window(mut cx, mut cy, mut win_w, mut win_h) == 0i32 {
+        s.hovered_ocr_word = ""
+        return
+    }
+    if cx < s.img_rect_x || cx > s.img_rect_x + s.img_rect_w || cy < s.img_rect_y || cy > s.img_rect_y + s.img_rect_h {
+        s.hovered_ocr_word = ""
+        return
+    }
+    let nx = ((cx - s.img_rect_x) / s.img_rect_w).to_f64()
+    let ny = ((cy - s.img_rect_y) / s.img_rect_h).to_f64()
+
+    let (hit, anchor_nx, anchor_ny): (str, f64, f64) = std.sync.Shared.with_mutex(shared, { ss =>
+        let .Some(idx) = doc_find_index(ss.doc, sid, false) else { return ("", 0.0, 0.0) }
+        let p = ss.doc.pages[idx]
+        let .Some(o) = p.ocr else { return ("", 0.0, 0.0) }
+        let pw = p.pixel_width.to_f64()
+        let ph = p.pixel_height.to_f64()
+        if pw <= 0.0 || ph <= 0.0 { return ("", 0.0, 0.0) }
+        let (ux, uy) = match p.rotation {
+            90u32 => (ny, 1.0 - nx)
+            180u32 => (1.0 - nx, 1.0 - ny)
+            270u32 => (1.0 - ny, nx)
+            _ => (nx, ny)
+        }
+        let px = ux * pw
+        let py = uy * ph
+        let pad = 6.0
+        for w in o.words {
+            if px >= w.bounds.x - pad && px <= w.bounds.x + w.bounds.width + pad &&
+               py >= w.bounds.y - pad && py <= w.bounds.y + w.bounds.height + pad {
+                let u0 = w.bounds.x / pw
+                let v0 = w.bounds.y / ph
+                let u1 = (w.bounds.x + w.bounds.width) / pw
+                let v1 = (w.bounds.y + w.bounds.height) / ph
+                let (dx0, dy0, dx1, _dy1) = match p.rotation {
+                    90u32 => (1.0 - v1, u0, 1.0 - v0, u1)
+                    180u32 => (1.0 - u1, 1.0 - v1, 1.0 - u0, 1.0 - v0)
+                    270u32 => (v0, 1.0 - u1, v1, 1.0 - u0)
+                    _ => (u0, v0, u1, v1)
+                }
+                return (w.text.clone(), (dx0 + dx1) * 0.5, dy0)
+            }
+        }
+        ("", 0.0, 0.0)
+    })
+    s.hovered_ocr_word = hit
+    if !s.hovered_ocr_word.is_empty() {
+        s.hover_x = s.img_rect_x + anchor_nx.to_f32() * s.img_rect_w
+        s.hover_y = s.img_rect_y + anchor_ny.to_f32() * s.img_rect_h
+    }
+}
+
+priv fn update_page_adj(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    page_id: Option<str>,
+    bri: Option<i32>,
+    con: Option<i32>,
+    sat: Option<i32>,
+) {
+    let .Some(sid) = page_id else { return }
+    std.sync.Shared.with_mutex(shared, { mut ss =>
+        if ss.busy { return }
+        if doc_find_index(ss.doc, sid, false) is .Some(idx) {
+            let old = ss.doc.pages[idx].adjustments
+            let next = ImageAdjustments {
+                brightness: bri ?? old.brightness
+                contrast: con ?? old.contrast
+                saturation: sat ?? old.saturation
+            }
+            if next != old {
+                ss.doc.pages[idx].adjustments = next
+                ss.doc.pages[idx].ocr = .None
+                doc_touch(mut ss.doc)
+            }
+        }
+    })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinPlatform } {
+        let args = std.os.args()
+        if args.len() >= 1u64 && args[0u64] == "--mcp-stdio" {
+            return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+                run_mcp_stdio_bridge(default_profile_dir())
+            }
+        }
+        if args.len() >= 2u64 && args[0u64] == "--scan-test" {
+            return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+                run_cli_scan_test(args[1u64])
+            }
+        }
+        if args.len() >= 2u64 && args[0u64] == "--paddle-test" {
+            return run_cli_paddle_test(args[1u64])
+        }
+        let start_hidden = args.len() >= 1u64 && args[0u64] == "--background"
+        provide { ui.WindowHost } {
+            run_gui(start_hidden)
+        }
+    }
+}

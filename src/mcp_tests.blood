@@ -1,0 +1,56 @@
+namespace scan_studio
+
+test "mcp settings validate port and 64-hex token" {
+    let good = LocalMcpSettings {
+        enabled: true
+        port: 52743u16
+        bearer_token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+    validate_mcp_settings(good)?
+    let bad_port = LocalMcpSettings { enabled: true, port: 0u16, bearer_token: good.bearer_token.clone() }
+    assert (try validate_mcp_settings(bad_port)).is_err()
+    let bad_tok = LocalMcpSettings { enabled: true, port: 52743u16, bearer_token: "short" }
+    assert (try validate_mcp_settings(bad_tok)).is_err()
+}
+
+test "mcp json-rpc handles initialize, tools/list, and document_list" {
+    provide { std.sys.Host, WinPlatform, http.Client.Stub(.empty()) } {
+        let sess = session_new(".", ".", .En)
+        let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+        defer std.sync.Shared.release_mutex(move shared)
+        let cancel = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move cancel)
+
+        let init_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        let init_resp = handle_mcp_json_rpc(shared, cancel, init_req.view_of())
+        assert init_resp is .Some(_)
+        let .Some(init_s) = init_resp else { return }
+        assert init_s.contains("ScanStudio")
+
+        let list_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        let list_resp = handle_mcp_json_rpc(shared, cancel, list_req.view_of())
+        let .Some(list_s) = list_resp else { return }
+        assert list_s.contains("scan_start")
+        assert list_s.contains("pdf_export")
+
+        let doc_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"document_list","arguments":{}}}"#)
+        let doc_resp = handle_mcp_json_rpc(shared, cancel, doc_req.view_of())
+        let .Some(doc_s) = doc_resp else { return }
+        assert doc_s.contains("doc-1")
+
+        // Verify ocr_configure accepts backend + language + pageIds
+        let cfg_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ocr_configure","arguments":{"documentId":"doc-1","expectedRevision":0,"enabled":true,"backend":"Paddle","language":"de-DE","pageIds":[]}}}"#)
+        let cfg_resp = handle_mcp_json_rpc(shared, cancel, cfg_req.view_of())
+        let .Some(cfg_s) = cfg_resp else { return }
+        assert cfg_s.contains("\"isError\":false")
+
+        // Verify scan_start requestId deduplication cache hit
+        std.sync.Shared.with_mutex(shared, { mut s =>
+            s.scan_requests.push(ScanRequestCache { request_id: "req-42", result_json: "{\"state\":\"completed\",\"result\":{\"documentId\":\"doc-1\",\"pageId\":\"page-99\",\"preview\":false}}" })
+        })
+        let dedup_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"scan_start","arguments":{"documentId":"doc-1","requestId":"req-42"}}}"#)
+        let dedup_resp = handle_mcp_json_rpc(shared, cancel, dedup_req.view_of())
+        let .Some(dedup_s) = dedup_resp else { return }
+        assert dedup_s.contains("page-99")
+    }
+}

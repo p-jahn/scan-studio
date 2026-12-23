@@ -1,45 +1,44 @@
-# Scan Studio
+# Scan Studio (Blood)
 
-A Windows desktop Jellyware for scanning and printer information, to replace the not-so-great HP ~~bloat~~ app. Tested with the HP DeskJet 2700 over Wi-Fi; other eSCL scanners are not verified.
+A native Windows desktop scanner app written in [Blood](https://github.com/anomalyco/blood) with **zero .NET dependencies** and **zero bundled external DLLs** (pure native Win32, Direct3D 12, DirectWrite, WIC, and WinRT COM OCR). Tested with the HP DeskJet 2700 over Wi-Fi; other eSCL scanners are not verified.
 
-- Automatic device discovery and offline/reconnect detection.
-- Fast preview, selectable DPI and color mode, and multipage PDF export.
-- Rotate, reorder, delete, and adjust brightness, contrast, and saturation per page.
-- Local Windows OCR or PaddleOCR for searchable PDFs, with recognized text visible on hover.
-- HP device status and ink information where supported.
-- Light/dark mode and German/English follow Windows automatically.
-- Background tray mode and an optional local MCP server for AI clients.
+- Automatic mDNS device discovery (`_uscan._tcp.local.` / `_uscans._tcp.local.`) and offline/reconnect detection.
+- Fast 75 DPI preview, selectable DPI and color mode, and multipage PDF 1.4 export with timestamped filenames.
+- Rotate, reorder, delete/restore (recycle bin), and adjust brightness, contrast, and saturation per page.
+- Local OCR for searchable PDFs with interactive word highlight previews:
+  - **Windows OCR** (native WinRT COM, no .NET) built in (`de-DE` / `en-US`).
+  - **PaddleOCR (PP-OCRv5)** available as an optional on-demand download (SHA-256 verified, stored under `%LOCALAPPDATA%\ScanStudio\paddleocr\`).
+- HP device status, capabilities, and ink information where supported.
+- Light/dark mode, Windows accent color, and German/English follow Windows automatically; window size and position (including Aero Snap) are persisted.
+- Runs in the Windows system tray when closed (left-click to reopen, right-click to open or quit, `--background` to start hidden, single-instance reopen).
+- Optional local MCP server (`127.0.0.1` Streamable HTTP with SSE `notifications/progress` and `requestId` deduplication, plus `--mcp-stdio` bridge) for AI clients.
 
 ## Build and run
 
-Requires Windows 11 x64 and the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on `PATH`.
+Requires Windows 10/11 x64, [Blood](https://github.com/anomalyco/blood), Clang 16+ / `lld-link`, and Visual Studio C++ Build Tools + Windows SDK. No .NET SDK or runtime is required.
 
-Download or clone the repository, open PowerShell in its folder, and run:
+Open PowerShell in the repository folder and run:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Then double-click `Scan Studio.cmd`. The build downloads dependencies and OCR models automatically; no Python or GPU setup is needed.
+Then double-click `Scan Studio.cmd` (or run `.\dist\ScanStudio\ScanStudio.exe`). Pass `--background` to start minimized to the system tray.
 
-Keep the printer on the same network. Allow discovery through Windows Firewall only on trusted private networks; if discovery fails, enter its address under **Advanced**.
+For quick command-line verification:
 
-Windows OCR needs the selected document language installed in Windows. PaddleOCR includes its own multilingual Latin model. Both run locally; OCR results can contain mistakes.
+```powershell
+# 1× 75 DPI scan + Windows OCR + PDF export against a connected scanner
+.\dist\ScanStudio\ScanStudio.exe --scan-test .\test-scan.pdf
 
-Closing the window keeps Scan Studio running in the system tray. Click its icon to reopen; right-click it to quit. Start `ScanStudio.exe --background` to skip opening the window.
-
-PDFs default to `%USERPROFILE%\scans`. Removed pages can be restored until the document is saved or a new one is started. Unsaved pages are lost when the app exits.
+# On-demand PaddleOCR download + recognition test on a local JPEG
+.\dist\ScanStudio\ScanStudio.exe --paddle-test .\path\to\page.jpg
+```
 
 ## MCP access
 
-In **Background & MCP**, enable local access and copy the **Streamable HTTP** or **stdio** configuration for your client. Keep Scan Studio running; all clients and the UI share the same document. Access is limited to this computer and requires the token in the copied configuration, so keep it private.
-
-MCP clients can read device information, scan and manage pages, adjust images, run OCR, search text, and export PDFs. Compatible clients can display estimated scan progress.
-
-OCR and image processing stay local, but an AI client may send retrieved scans or text to its provider. Only connect trusted clients.
+In **Background & MCP**, enable local access (starts/stops immediately without restarting) and copy the **Streamable HTTP** or **stdio** configuration for your client. Access is limited to `127.0.0.1` and requires the bearer token in the copied configuration.
 
 ## License
 
 Original code: [0BSD](LICENSE). Dependencies retain their own licenses; see [third-party notices](THIRD-PARTY-NOTICES.md).
-
-AI was used to create this.

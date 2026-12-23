@@ -1,0 +1,217 @@
+namespace scan_studio
+
+pub fn accent_color(rgb: u32) -> ui.Color {
+    let r = ((rgb / 65536u32) % 256u32).to_u8()
+    let g = ((rgb / 256u32) % 256u32).to_u8()
+    let b = (rgb % 256u32).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+pub fn accent_on_color(rgb: u32) -> ui.Color {
+    let r = ((rgb / 65536u32) % 256u32).to_f64()
+    let g = ((rgb / 256u32) % 256u32).to_f64()
+    let b = (rgb % 256u32).to_f64()
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    if lum > 155.0 { ui.Color.srgb(18u8, 18u8, 20u8, 1.0) } else { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+}
+
+pub fn accent_button<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    accent: ui.Color,
+    fg: ui.Color,
+    fill: bool,
+    size_sm: bool,
+    disabled: bool,
+    move msg: Msg,
+) {
+    let pad = if size_sm { ui.Insets.xy(10.0, 5.0) } else { ui.Insets.xy(16.0, 8.0) }
+    let font_sz = if size_sm { 12.0 } else { 13.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(accent)
+        hover_bg: .Some(ui.Color.over_srgb(accent, fg, 0.10))
+        pressed_bg: .Some(ui.Color.over_srgb(accent, fg, 0.18))
+        radius: 6.0
+        pad: pad
+        opacity: if disabled { 0.45 } else { 1.0 }
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(font_sz, ui.FACE_SEMIBOLD)
+        color: .Some(fg)
+    })
+    let w_sz: ui.Sizing = if fill { .Fill } else { .Hug }
+    v.row(key, ui.Box { w: w_sz, align: .Center, justify: .Center, style: st }) { mut v =>
+        if !disabled { v.on_click(move msg) }
+        v.text("lbl", label, txt_st)
+    }
+}
+
+pub fn accent_badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    accent: ui.Color,
+    fg: ui.Color,
+) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(accent)
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 3.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: pill_st }) { mut v =>
+        v.text("lbl", label, txt_st)
+    }
+}
+
+pub fn accent_tabs<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    active: u64,
+    pal: ui.Theme,
+    accent: ui.Color,
+    pick: |u64| -> Msg,
+) {
+    v.row(key, ui.Box { gap: 18.0, align: .Center }) { mut v =>
+        for i in 0..labels.len {
+            let is_act = i == active
+            let txt_st = v.style(ui.Style {
+                font: ui.Font.sized(13.0, if is_act { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                color: .Some(if is_act { pal.text } else { pal.muted })
+            })
+            let bar_st = v.style(ui.Style {
+                bg: .Some(if is_act { accent } else { ui.Color.clear() })
+                corners: .Capsule
+            })
+            v.col_ix(i, ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.on_click(pick(i))
+                v.text("t", labels[i], txt_st)
+                v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: bar_st })
+            }
+        }
+    }
+}
+
+pub fn accent_switch<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    pal: ui.Theme,
+    accent: ui.Color,
+    move msg: Msg,
+) {
+    let track_bg = if checked { accent } else { pal.border }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg)
+        corners: .Capsule
+        pad: ui.Insets.all(2.0)
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        corners: .Circle
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(pal.text)
+    })
+    v.row(key, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, lbl_st)
+        v.space()
+        v.row("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: if checked { .End } else { .Start }, style: track_st }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob_st })
+        }
+    }
+}
+
+pub fn accent_progress<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    value: f32,
+    width: f32,
+    pal: ui.Theme,
+    accent: ui.Color,
+) {
+    let clamped = std.num.clamp<f32>(value, 0.0, 1.0)
+    let fill_w = width * clamped
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(pal.border)
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(accent)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+        v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+    }
+}
+
+pub fn accent_slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    spec: ui.kit.SliderSpec,
+    pal: ui.Theme,
+    accent: ui.Color,
+    dark: bool,
+    on_change: |f32| -> Msg,
+) {
+    let width = spec.width
+    let thumb_sz = 16.0
+    let clamped = std.num.clamp<f32>(value, spec.min, spec.max)
+    let span_val = spec.max - spec.min
+    let ratio = if span_val > 0.0 { (clamped - spec.min) / span_val } else { 0.0 }
+    let travel = width - thumb_sz
+    let thumb_x = travel * ratio
+    let fill_w = if ratio > 0.0 { thumb_x + thumb_sz * 0.5 } else { 0.0 }
+    let root_st = v.style(ui.Style { opacity: if spec.disabled { 0.45 } else { 1.0 } })
+    let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(pal.border), clip_children: true })
+    let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(accent), opacity: if ratio > 0.0 { 1.0 } else { 0.0 } })
+    let thumb_bg = if dark { pal.text } else { pal.bg }
+    let thumb_st = v.style(ui.Style { corners: .Circle, bg: .Some(thumb_bg), border_w: 1.0, border: .Some(pal.border) })
+
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 24.0 }, style: root_st }) { mut v =>
+        if !spec.disabled {
+            let action_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                color: .Some(ui.Color.clear())
+                font: ui.Font.sized(0.0, 0u8)
+                pad: ui.Insets.zero()
+            })
+            v.button_box("act", label, .Fill, .Fill, action_st, on_change(clamped))
+            v.on_drag { ev: ui.DragEvent =>
+                if ev.kind is .Cancel { return .None }
+                let span = ev.rect.w - thumb_sz
+                let r = if span > 0.0 { std.num.clamp<f32>((ev.x - ev.rect.x - thumb_sz * 0.5) / span, 0.0, 1.0) } else { 0.0 }
+                let raw = spec.min + r * span_val
+                let next = if spec.step > 0.0 {
+                    let steps = std.f64.round(((raw - spec.min) / spec.step).to_f64()).to_f32()
+                    std.num.clamp<f32>(spec.min + steps * spec.step, spec.min, spec.max)
+                } else {
+                    raw
+                }
+                if next == value { .None } else { .Some(on_change(next)) }
+            }
+        }
+        v.stack("vis", ui.Box.fill()) { mut v =>
+            v.row("tr_row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.row("tr", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track_st }) { mut v =>
+                    v.rect("fl", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+                }
+            }
+            let th_pad = v.style(ui.Style { pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 } })
+            v.row("th_row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: th_pad }) { mut v =>
+                v.rect("th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: thumb_st })
+            }
+        }
+    }
+}

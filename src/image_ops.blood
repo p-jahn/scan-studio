@@ -1,0 +1,140 @@
+namespace scan_studio
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImageAdjustments {
+    pub brightness: i32 = 0i32
+    pub contrast: i32 = 0i32
+    pub saturation: i32 = 0i32
+}
+
+pub fn adjustments_is_neutral(a: ImageAdjustments) -> bool {
+    a.brightness == 0i32 && a.contrast == 0i32 && a.saturation == 0i32
+}
+
+priv fn clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    (v + 0.5).to_u64().to_u8()
+}
+
+/// Applies brightness, contrast, and saturation to straight RGBA8 pixels (preserving alpha).
+pub fn apply_adjustments_rgba(src: image.Image, adj: ImageAdjustments) -> image.Image {
+    if adjustments_is_neutral(adj) { return src.clone() }
+    let sat = 1.0 + adj.saturation.to_f64() / 100.0
+    let con = 1.0 + adj.contrast.to_f64() / 100.0
+    let bri = adj.brightness.to_f64() * 255.0 / 100.0
+    let n = src.pixels.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let r = src.pixels[i].to_f64()
+        let g = src.pixels[i + 1u64].to_f64()
+        let b = src.pixels[i + 2u64].to_f64()
+        let a = src.pixels[i + 3u64]
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let nr = ((lum + (r - lum) * sat) - 127.5) * con + 127.5 + bri
+        let ng = ((lum + (g - lum) * sat) - 127.5) * con + 127.5 + bri
+        let nb = ((lum + (b - lum) * sat) - 127.5) * con + 127.5 + bri
+        out.push(clamp_u8(nr))
+        out.push(clamp_u8(ng))
+        out.push(clamp_u8(nb))
+        out.push(a)
+        i += 4u64
+    }
+    image.Image { w: src.w, h: src.h, pixels: out }
+}
+
+/// Rotates an RGBA8 image clockwise by 0, 90, 180, or 270 degrees.
+pub fn rotate_rgba(src: image.Image, degrees: u32) -> image.Image {
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    if degrees == 0u32 || w == 0u64 || h == 0u64 { return src.clone() }
+    let out_w = if degrees == 90u32 || degrees == 270u32 { h } else { w }
+    let out_h = if degrees == 90u32 || degrees == 270u32 { w } else { h }
+    let total = out_w * out_h * 4u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total { out.push(0u8) }
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match degrees {
+                90u32 => (h - 1u64 - y, x)
+                180u32 => (w - 1u64 - x, h - 1u64 - y)
+                270u32 => (y, w - 1u64 - x)
+                _ => (x, y)
+            }
+            let si = (y * w + x) * 4u64
+            let di = (dy * out_w + dx) * 4u64
+            out[di] = src.pixels[si]
+            out[di + 1u64] = src.pixels[si + 1u64]
+            out[di + 2u64] = src.pixels[si + 2u64]
+            out[di + 3u64] = src.pixels[si + 3u64]
+        }
+    }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: out }
+}
+
+/// Decodes JPEG to RGBA8 using pure Blood `pkg/image`, falling back to native Win32 WIC (e.g. for HP DNL JPEGs).
+pub fn decode_jpeg_with_fallback(jpeg: [u8], max_edge: u32) -> (image.Image, u32, u32) needs { WinPlatform } fails { image.Error } {
+    let caps = image.Caps { max_pixels: 120_000_000u64, max_chunks: 8192u64 }
+    if (try image.decode(jpeg, caps)) is .Ok(full) {
+        let ow = full.w
+        let oh = full.h
+        let longest = if ow >= oh { ow } else { oh }
+        if max_edge == 0u32 || longest <= max_edge {
+            return (full, ow, oh)
+        }
+        let scale = max_edge.to_f64() / longest.to_f64()
+        let nw = std.num.max<u32>(1u32, (ow.to_f64() * scale).to_u64().to_u32())
+        let nh = std.num.max<u32>(1u32, (oh.to_f64() * scale).to_u64().to_u32())
+        let resized = image.resize(full, nw, nh)?
+        return (resized, ow, oh)
+    }
+    let orig_w: u32 = 0u32
+    let orig_h: u32 = 0u32
+    let out_w: u32 = 0u32
+    let out_h: u32 = 0u32
+    let empty: Vec<u8> = []
+    let probe = WinPlatform.decode_jpeg_rgba(jpeg, max_edge, mut orig_w, mut orig_h, mut out_w, mut out_h, mut empty.items.slice_mut(0u64, 0u64))
+    if probe < 0i32 || out_w == 0u32 || out_h == 0u32 {
+        fail image.Error.Malformed
+    }
+    let total = out_w.to_u64() * out_h.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total { buf.push(0u8) }
+    let rc = WinPlatform.decode_jpeg_rgba(jpeg, max_edge, mut orig_w, mut orig_h, mut out_w, mut out_h, mut buf.items.slice_mut(0u64, total))
+    if rc != 0i32 {
+        fail image.Error.Malformed
+    }
+    (image.Image { w: out_w, h: out_h, pixels: buf }, orig_w, orig_h)
+}
+
+/// Decodes JPEG to a preview RGBA image (downscaled to max edge `max_edge` px).
+pub fn decode_preview_image(jpeg: [u8], max_edge: u32) -> image.Image fails { image.Error } {
+    let caps = image.Caps { max_pixels: 120_000_000u64, max_chunks: 8192u64 }
+    let full = image.decode(jpeg, caps)?
+    let longest = if full.w >= full.h { full.w } else { full.h }
+    if longest <= max_edge { return full }
+    let scale = max_edge.to_f64() / longest.to_f64()
+    let nw = std.num.max<u32>(1u32, (full.w.to_f64() * scale).to_u64().to_u32())
+    let nh = std.num.max<u32>(1u32, (full.h.to_f64() * scale).to_u64().to_u32())
+    image.resize(full, nw, nh)?
+}
+
+/// Inspects JPEG pixel dimensions without full decode.
+pub fn inspect_jpeg_size(jpeg: [u8]) -> (u32, u32) fails { image.Error } {
+    let caps = image.Caps { max_pixels: 200_000_000u64, max_chunks: 8192u64 }
+    let info = image.inspect(jpeg, caps)?
+    (info.w, info.h)
+}
+
+/// Encodes an adjusted page JPEG for PDF export (returns original bytes when neutral).
+pub fn export_page_jpeg(raw_jpeg: [u8], adj: ImageAdjustments, quality: u32) -> Vec<u8> needs { WinPlatform } fails { image.Error } {
+    if adjustments_is_neutral(adj) {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(raw_jpeg.len)
+        for b in raw_jpeg { copy.push(b) }
+        return copy
+    }
+    let (decoded, _, _) = decode_jpeg_with_fallback(raw_jpeg, 0u32)?
+    let adjusted = apply_adjustments_rgba(decoded, adj)
+    image.jpeg_encode_420(adjusted, quality)?
+}

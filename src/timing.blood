@@ -1,0 +1,26 @@
+namespace scan_studio
+
+/// Measured HP DeskJet 2700 scan durations (seconds) from `docs/scan-timings-deskjet-2700.json`.
+/// Returns `None` for unknown models or unmeasured combinations.
+pub fn expected_scan_seconds(model: str, max_width: u32, max_height: u32, dpi: u32, color_mode: str, a4: bool, preview: bool) -> Option<f64> {
+    if model != "DeskJet 2700 All-in-One Printer series" || max_width != 2550u32 || max_height != 3508u32 {
+        return .None
+    }
+    let rgb = color_mode == "RGB24"
+    let gray = color_mode == "Grayscale8"
+    if !rgb && !gray { return .None }
+    if preview {
+        if dpi != 75u32 { return .None }
+        if rgb { return .Some(if a4 { 5.23 } else { 4.93 }) }
+        return .Some(if a4 { 3.32 } else { 3.31 })
+    }
+    match dpi {
+        75u32 => if rgb { .Some(if a4 { 4.91 } else { 4.95 }) } else { .Some(if a4 { 3.26 } else { 3.39 }) }
+        100u32 => if rgb { .Some(if a4 { 8.98 } else { 9.14 }) } else { .Some(if a4 { 3.27 } else { 3.36 }) }
+        200u32 => if rgb { .Some(if a4 { 17.42 } else { 17.81 }) } else { .Some(if a4 { 6.22 } else { 6.29 }) }
+        300u32 => if rgb { .Some(if a4 { 17.46 } else { 17.69 }) } else { .Some(if a4 { 6.17 } else { 6.34 }) }
+        600u32 => if rgb { .Some(if a4 { 68.67 } else { 69.90 }) } else { .Some(if a4 { 68.66 } else { 69.87 }) }
+        1200u32 => if rgb { .Some(if a4 { 267.59 } else { 262.74 }) } else { .Some(if a4 { 258.62 } else { 262.66 }) }
+        _ => .None
+    }
+}

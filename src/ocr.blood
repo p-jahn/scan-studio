@@ -1,0 +1,131 @@
+namespace scan_studio
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OcrBackend { Windows, Paddle }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WordBounds {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecognizedWord {
+    pub text: str
+    pub bounds: WordBounds
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PageOcr {
+    pub backend: OcrBackend = .Windows
+    pub language: str
+    pub adjustments: ImageAdjustments
+    pub words: Vec<RecognizedWord>
+}
+
+pub struct OcrError {
+    pub message: str
+}
+
+priv fn parse_ocr_tsv(text: str, sx: f64, sy: f64) -> Vec<RecognizedWord> {
+    let words: Vec<RecognizedWord> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 5u64 { continue }
+        let x = std.num.parse_f64(parts[0u64]) ?? 0.0
+        let y = std.num.parse_f64(parts[1u64]) ?? 0.0
+        let w = std.num.parse_f64(parts[2u64]) ?? 0.0
+        let h = std.num.parse_f64(parts[3u64]) ?? 0.0
+        let word_txt = parts[4u64].trim()
+        if !word_txt.is_empty() && w > 0.0 && h > 0.0 {
+            words.push(RecognizedWord {
+                text: word_txt
+                bounds: WordBounds { x: x * sx, y: y * sy, width: w * sx, height: h * sy }
+            })
+        }
+    }
+    words
+}
+
+/// Runs local Windows OCR (native WinRT COM, zero .NET) on an RGBA image.
+/// Maps recognized word boxes back to full-resolution `(orig_w, orig_h)` pixel coordinates.
+pub fn recognize_rgba_windows(
+    src: image.Image,
+    orig_w: u32,
+    orig_h: u32,
+    language: str,
+    adj: ImageAdjustments,
+) -> PageOcr needs { WinPlatform } fails { OcrError } {
+    let longest = if src.w >= src.h { src.w } else { src.h }
+    let work = if longest > 2600u32 {
+        let scale = 2600.0 / longest.to_f64()
+        let nw = std.num.max<u32>(1u32, (src.w.to_f64() * scale).to_u64().to_u32())
+        let nh = std.num.max<u32>(1u32, (src.h.to_f64() * scale).to_u64().to_u32())
+        try { image.resize(src, nw, nh)? } catch {
+            _ => fail OcrError { message: "Failed to resize image for OCR." }
+        }
+    } else {
+        src.clone()
+    }
+
+    let lang_b = std.bytes.of_str(language)
+    let out: Vec<u8> = Vec.with_capacity<u8>(262_144u64)
+    for _ in 0..262_144u64 { out.push(0u8) }
+
+    let n = WinPlatform.ocr_rgba(work.pixels.view_of(), work.w, work.h, lang_b.view_of(), mut out.items.slice_mut(0u64, 262_144u64))
+    if n == -2i64 {
+        fail OcrError { message: "Windows OCR language ${language} is not installed." }
+    }
+    if n < 0i64 {
+        fail OcrError { message: "Windows OCR failed." }
+    }
+
+    let words: Vec<RecognizedWord> = if n > 0i64 {
+        let slice = out.slice(0u64, n.to_u64())
+        let text = try { std.text.from_utf8(slice)? } catch {
+            std.Malformed { .. } => fail OcrError { message: "Invalid UTF-8 from Windows OCR." }
+        }
+        parse_ocr_tsv(text, orig_w.to_f64() / work.w.to_f64(), orig_h.to_f64() / work.h.to_f64())
+    } else {
+        []
+    }
+
+    PageOcr { backend: .Windows, language: language.clone(), adjustments: adj, words: words }
+}
+
+/// Runs local PaddleOCR (PP-OCRv5 via dynamically loaded Microsoft ONNX Runtime C API) on an RGBA image.
+pub fn recognize_rgba_paddle(
+    profile_dir: str,
+    src: image.Image,
+    orig_w: u32,
+    orig_h: u32,
+    adj: ImageAdjustments,
+) -> PageOcr needs { WinPlatform } fails { OcrError } {
+    let dir = paddle_install_dir(profile_dir)
+    let dir_b = std.bytes.of_str(dir)
+    let out: Vec<u8> = Vec.with_capacity<u8>(262_144u64)
+    for _ in 0..262_144u64 { out.push(0u8) }
+
+    let n = WinPlatform.paddle_ocr_rgba(dir_b.view_of(), src.pixels.view_of(), src.w, src.h, mut out.items.slice_mut(0u64, 262_144u64))
+    if n == -2i64 {
+        fail OcrError { message: "PaddleOCR is not installed yet. Click Download PaddleOCR to install it." }
+    }
+    if n < 0i64 {
+        fail OcrError { message: "PaddleOCR failed (code ${n})." }
+    }
+
+    let words: Vec<RecognizedWord> = if n > 0i64 {
+        let slice = out.slice(0u64, n.to_u64())
+        let text = try { std.text.from_utf8(slice)? } catch {
+            std.Malformed { .. } => fail OcrError { message: "Invalid UTF-8 from PaddleOCR." }
+        }
+        parse_ocr_tsv(text, orig_w.to_f64() / src.w.to_f64(), orig_h.to_f64() / src.h.to_f64())
+    } else {
+        []
+    }
+
+    PageOcr { backend: .Paddle, language: "latin", adjustments: adj, words: words }
+}

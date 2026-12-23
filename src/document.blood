@@ -1,0 +1,280 @@
+namespace scan_studio
+
+pub struct ScanPage {
+    pub id: str
+    pub number: u64
+    pub jpeg: Vec<u8>
+    pub preview: image.Image
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub dpi: u32
+    pub color_mode: str
+    pub rotation: u32 = 0u32
+    pub adjustments: ImageAdjustments = ImageAdjustments {}
+    pub ocr_backend: OcrBackend = .Windows
+    pub ocr_language: str = "en-US"
+    pub ocr: Option<PageOcr> = .None
+    pub removed: bool = false
+}
+
+pub struct DocError {
+    pub message: str
+}
+
+pub fn page_from_jpeg(id: str, move jpeg: Vec<u8>, dpi: u32, color_mode: str, default_lang: str) -> ScanPage needs { WinPlatform } fails { image.Error } {
+    let (preview, w, h) = decode_jpeg_with_fallback(jpeg.view_of(), 1200u32)?
+    let mode = if color_mode == "Farbe" {
+        "RGB24"
+    } else if color_mode == "Graustufen" {
+        "Grayscale8"
+    } else {
+        color_mode.clone()
+    }
+    ScanPage {
+        id: id.clone()
+        number: 0u64
+        jpeg: move jpeg
+        preview: preview
+        pixel_width: w
+        pixel_height: h
+        dpi: dpi
+        color_mode: mode
+        ocr_language: default_lang.clone()
+    }
+}
+
+pub fn page_detail(p: ScanPage, lang: Lang) -> str {
+    let cm = if p.color_mode == "RGB24" { t(lang, "Color") } else { t(lang, "Grayscale") }
+    let rot = if p.rotation == 0u32 { "" } else { " · ${p.rotation}°" }
+    let corr = if adjustments_is_neutral(p.adjustments) { "" } else { " · ${t(lang, "Corrected")}" }
+    "${p.dpi} DPI · ${cm}${rot}${corr}"
+}
+
+pub fn page_display_rgba(p: ScanPage, show_ocr: bool) -> image.Image {
+    let adj = apply_adjustments_rgba(p.preview, p.adjustments)
+    if show_ocr {
+        if p.ocr is .Some(o) {
+            draw_ocr_boxes_rgba(mut adj, p.pixel_width, p.pixel_height, o.words.view_of())
+        }
+    }
+    rotate_rgba(adj, p.rotation)
+}
+
+priv fn blend_blue_px(mut pixels: Vec<u8>, idx: u64, border: bool) {
+    if idx + 2u64 >= pixels.len() { return }
+    if border {
+        pixels[idx] = 30u8
+        pixels[idx + 1u64] = 144u8
+        pixels[idx + 2u64] = 255u8
+    } else {
+        // 20% DodgerBlue tint over existing pixel
+        let r = pixels[idx].to_u64()
+        let g = pixels[idx + 1u64].to_u64()
+        let b = pixels[idx + 2u64].to_u64()
+        pixels[idx] = ((r * 80u64 + 30u64 * 20u64) / 100u64).to_u8()
+        pixels[idx + 1u64] = ((g * 80u64 + 144u64 * 20u64) / 100u64).to_u8()
+        pixels[idx + 2u64] = ((b * 80u64 + 255u64 * 20u64) / 100u64).to_u8()
+    }
+}
+
+priv fn draw_ocr_boxes_rgba(mut img: image.Image, orig_w: u32, orig_h: u32, words: [RecognizedWord]) {
+    if orig_w == 0u32 || orig_h == 0u32 || img.w == 0u32 || img.h == 0u32 { return }
+    let pw = img.w.to_u64()
+    let ph = img.h.to_u64()
+    let sx = pw.to_f64() / orig_w.to_f64()
+    let sy = ph.to_f64() / orig_h.to_f64()
+    for word in words {
+        if word.bounds.width <= 0.0 || word.bounds.height <= 0.0 { continue }
+        let x0_f = word.bounds.x * sx
+        let y0_f = word.bounds.y * sy
+        let x1_f = (word.bounds.x + word.bounds.width) * sx
+        let y1_f = (word.bounds.y + word.bounds.height) * sy
+        let x0 = if x0_f < 0.0 { 0u64 } else { std.num.min<u64>(pw - 1u64, x0_f.to_u64()) }
+        let y0 = if y0_f < 0.0 { 0u64 } else { std.num.min<u64>(ph - 1u64, y0_f.to_u64()) }
+        let x1 = if x1_f < 0.0 { 0u64 } else { std.num.min<u64>(pw - 1u64, x1_f.to_u64()) }
+        let y1 = if y1_f < 0.0 { 0u64 } else { std.num.min<u64>(ph - 1u64, y1_f.to_u64()) }
+        if x1 <= x0 || y1 <= y0 { continue }
+        for y in y0..=y1 {
+            let is_y_edge = y == y0 || y == y1
+            for x in x0..=x1 {
+                let is_edge = is_y_edge || x == x0 || x == x1
+                let idx = (y * pw + x) * 4u64
+                blend_blue_px(mut img.pixels, idx, is_edge)
+            }
+        }
+    }
+}
+
+pub struct ScanDocument {
+    pub id: str
+    pub revision: u64 = 0u64
+    pub dirty: bool = false
+    pub ocr_enabled: bool = true
+    pub pages: Vec<ScanPage> = []
+    pub next_id: u64 = 1u64
+}
+
+pub fn doc_new(id: str) -> ScanDocument {
+    ScanDocument { id: id.clone() }
+}
+
+pub fn doc_active_count(d: ScanDocument) -> u64 {
+    let c: u64 = 0u64
+    for p in d.pages {
+        if !p.removed { c += 1u64 }
+    }
+    c
+}
+
+pub fn doc_removed_count(d: ScanDocument) -> u64 {
+    let c: u64 = 0u64
+    for p in d.pages {
+        if p.removed { c += 1u64 }
+    }
+    c
+}
+
+pub fn doc_has_content(d: ScanDocument) -> bool {
+    !d.pages.is_empty()
+}
+
+pub fn doc_renumber(mut d: ScanDocument) {
+    let num: u64 = 1u64
+    for i in 0..d.pages.len() {
+        if !d.pages[i].removed {
+            d.pages[i].number = num
+            num += 1u64
+        } else {
+            d.pages[i].number = 0u64
+        }
+    }
+}
+
+pub fn doc_touch(mut d: ScanDocument) {
+    d.revision += 1u64
+    d.dirty = true
+}
+
+pub fn doc_add_page(mut d: ScanDocument, move page: ScanPage) {
+    d.pages.push(move page)
+    doc_renumber(mut d)
+    doc_touch(mut d)
+}
+
+pub fn doc_find_index(d: ScanDocument, id: str, include_removed: bool) -> Option<u64> {
+    for i in 0..d.pages.len() {
+        if d.pages[i].id == id && (include_removed || !d.pages[i].removed) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn doc_remove_pages(mut d: ScanDocument, ids: [str]) fails { DocError } {
+    let indices: Vec<u64> = []
+    for id in ids {
+        let .Some(idx) = doc_find_index(d, id, false) else {
+            fail DocError { message: "page_not_found: The page is not in this document." }
+        }
+        if !indices.contains(idx) { indices.push(idx) }
+    }
+    for idx in indices {
+        d.pages[idx].removed = true
+    }
+    doc_renumber(mut d)
+    doc_touch(mut d)
+}
+
+pub fn doc_restore_pages(mut d: ScanDocument, ids: [str]) fails { DocError } {
+    let indices: Vec<u64> = []
+    for id in ids {
+        let found: Option<u64> = .None
+        for i in 0..d.pages.len() {
+            if d.pages[i].id == id && d.pages[i].removed {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail DocError { message: "page_not_removed: The page is not in the recycle bin." }
+        }
+        if !indices.contains(idx) { indices.push(idx) }
+    }
+    for idx in indices {
+        d.pages[idx].removed = false
+    }
+    doc_renumber(mut d)
+    doc_touch(mut d)
+}
+
+pub fn doc_reorder_active(mut d: ScanDocument, ids: [str]) fails { DocError } {
+    let active_count = doc_active_count(d)
+    if ids.len != active_count {
+        fail DocError { message: "invalid_order: Supply every active page ID exactly once." }
+    }
+    let seen: Vec<str> = []
+    let ordered_indices: Vec<u64> = []
+    for id in ids {
+        if seen.contains(id) {
+            fail DocError { message: "invalid_order: Supply every active page ID exactly once." }
+        }
+        let .Some(idx) = doc_find_index(d, id, false) else {
+            fail DocError { message: "invalid_order: Supply every active page ID exactly once." }
+        }
+        seen.push(id.clone())
+        ordered_indices.push(idx)
+    }
+    // Rebuild active slots in-place while keeping removed pages at their original positions
+    let ordered_pages: Vec<ScanPage> = []
+    for idx in ordered_indices {
+        ordered_pages.push(d.pages[idx].clone())
+    }
+    let next: u64 = 0u64
+    for i in 0..d.pages.len() {
+        if !d.pages[i].removed {
+            d.pages[i] = ordered_pages[next].clone()
+            next += 1u64
+        }
+    }
+    doc_renumber(mut d)
+    doc_touch(mut d)
+}
+
+pub fn doc_mark_saved(mut d: ScanDocument) {
+    let kept: Vec<ScanPage> = []
+    let had_removed = false
+    for p in d.pages {
+        if p.removed {
+            had_removed = true
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    d.pages = kept
+    if had_removed { d.revision += 1u64 }
+    d.dirty = false
+    doc_renumber(mut d)
+}
+
+pub fn doc_reset(mut d: ScanDocument, new_id: str) {
+    d.id = new_id.clone()
+    d.revision = 0u64
+    d.dirty = false
+    d.pages.clear()
+}
+
+pub fn doc_active_ids(d: ScanDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.pages {
+        if !p.removed { out.push(p.id.clone()) }
+    }
+    out
+}
+
+pub fn doc_removed_ids(d: ScanDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.pages {
+        if p.removed { out.push(p.id.clone()) }
+    }
+    out
+}

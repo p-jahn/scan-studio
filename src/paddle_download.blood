@@ -1,0 +1,166 @@
+namespace scan_studio
+
+pub const ORT_DOWNLOAD_URL: str = "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip"
+pub const ORT_DOWNLOAD_SHA256: str = "78D447051E48BD2E1E778BBA378BEC4ECE11191C9E538CF7B2C4A4565E8F5581"
+
+pub const PADDLE_MODELS_URL: str = "https://api.nuget.org/v3-flatcontainer/rapidocrnet/4.2.0/rapidocrnet.4.2.0.nupkg"
+pub const PADDLE_MODELS_SHA256: str = "DF7424E3B613BF356C5CF53E546AAACDFD000181A49840BC05EE49C7E35E4574"
+
+pub fn paddle_install_dir(profile_dir: str) -> str {
+    std.path.join(profile_dir, "paddleocr")
+}
+
+pub fn paddle_is_installed(profile_dir: str) -> bool needs { std.sys.Fs } {
+    let dir = paddle_install_dir(profile_dir)
+    let required: [str; 5] = [
+        "onnxruntime.dll",
+        "ch_PP-OCRv5_mobile_det.onnx",
+        "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
+        "latin_PP-OCRv5_rec_mobile_infer.onnx",
+        "ppocrv5_latin_dict.txt",
+    ]
+    for name in required {
+        if !(std.sys.Fs.exists(std.path.join(dir, name)) ?? false) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct PaddleInstallError {
+    pub message: str
+}
+
+priv fn u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() + (b[off + 1u64].to_u16() * 256u16)
+}
+
+priv fn u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() +
+        (b[off + 1u64].to_u32() * 256u32) +
+        (b[off + 2u64].to_u32() * 65536u32) +
+        (b[off + 3u64].to_u32() * 16777216u32)
+}
+
+/// Extracts a single named entry from an in-memory ZIP archive (methods 0=stored, 8=deflate).
+pub fn zip_extract_entry(zip_bytes: [u8], target_name: str) -> Vec<u8> fails { PaddleInstallError } {
+    let n = zip_bytes.len
+    if n < 22u64 {
+        fail PaddleInstallError { message: "Archive is truncated." }
+    }
+    // Find End of Central Directory (PK\x05\x06) scanning backwards from end (max comment 65535).
+    let search_start = if n > 65557u64 { n - 65557u64 } else { 0u64 }
+    let eocd: Option<u64> = .None
+    let pos = n - 22u64
+    loop {
+        if zip_bytes[pos] == 0x50u8 && zip_bytes[pos + 1u64] == 0x4bu8 && zip_bytes[pos + 2u64] == 0x05u8 && zip_bytes[pos + 3u64] == 0x06u8 {
+            eocd = .Some(pos)
+            break
+        }
+        if pos == search_start { break }
+        pos -= 1u64
+    }
+    let .Some(eocd_off) = eocd else {
+        fail PaddleInstallError { message: "Invalid ZIP archive (missing EOCD)." }
+    }
+    let cd_count = u16_le(zip_bytes, eocd_off + 10u64).to_u64()
+    let cd_off = u32_le(zip_bytes, eocd_off + 16u64).to_u64()
+
+    let cur = cd_off
+    for _ in 0..cd_count {
+        if cur + 46u64 > n { break }
+        if zip_bytes[cur] != 0x50u8 || zip_bytes[cur + 1u64] != 0x4bu8 || zip_bytes[cur + 2u64] != 0x01u8 || zip_bytes[cur + 3u64] != 0x02u8 {
+            break
+        }
+        let method = u16_le(zip_bytes, cur + 10u64)
+        let comp_sz = u32_le(zip_bytes, cur + 20u64).to_u64()
+        let uncomp_sz = u32_le(zip_bytes, cur + 24u64).to_u64()
+        let name_len = u16_le(zip_bytes, cur + 28u64).to_u64()
+        let extra_len = u16_le(zip_bytes, cur + 30u64).to_u64()
+        let comment_len = u16_le(zip_bytes, cur + 32u64).to_u64()
+        let local_off = u32_le(zip_bytes, cur + 42u64).to_u64()
+        if cur + 46u64 + name_len > n { break }
+        let name = try { std.text.from_utf8_slice(zip_bytes[(cur + 46u64)..(cur + 46u64 + name_len)])? } catch { _ => "" }
+        if name == target_name {
+            if local_off + 30u64 > n {
+                fail PaddleInstallError { message: "Corrupt ZIP local header." }
+            }
+            let l_name_len = u16_le(zip_bytes, local_off + 26u64).to_u64()
+            let l_extra_len = u16_le(zip_bytes, local_off + 28u64).to_u64()
+            let data_off = local_off + 30u64 + l_name_len + l_extra_len
+            if data_off + comp_sz > n {
+                fail PaddleInstallError { message: "Corrupt ZIP entry bounds." }
+            }
+            let payload = zip_bytes[data_off..(data_off + comp_sz)]
+            if method == 0u16 {
+                let out: Vec<u8> = Vec.with_capacity<u8>(comp_sz)
+                for b in payload { out.push(b) }
+                return out
+            }
+            if method == 8u16 {
+                let out = try { std.compress.deflate.inflate_raw(payload, uncomp_sz + 64u64)? } catch {
+                    _ => fail PaddleInstallError { message: "Failed to decompress ${target_name}." }
+                }
+                return out
+            }
+            fail PaddleInstallError { message: "Unsupported ZIP compression method ${method}." }
+        }
+        cur += 46u64 + name_len + extra_len + comment_len
+    }
+    fail PaddleInstallError { message: "Entry not found in archive: ${target_name}" }
+}
+
+/// Downloads ONNX Runtime (Microsoft GitHub) and PP-OCRv5 models (RapidOcrNet NuGet),
+/// verifies pinned SHA-256 hashes, and extracts them into `<profile_dir>/paddleocr/`.
+pub fn install_paddle_ocr(profile_dir: str) needs { WinPlatform, std.sys.Fs } fails { PaddleInstallError } {
+    let dir = paddle_install_dir(profile_dir)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        _ => fail PaddleInstallError { message: "Could not create directory ${dir}." }
+    }
+
+    let ort_zip = std.path.join(dir, "_ort.zip")
+    let rapid_zip = std.path.join(dir, "_rapid.nupkg")
+
+    let rc1 = WinPlatform.https_download(
+        std.bytes.of_str(ORT_DOWNLOAD_URL).view_of(),
+        std.bytes.of_str(ort_zip).view_of(),
+        std.bytes.of_str(ORT_DOWNLOAD_SHA256).view_of(),
+    )
+    if rc1 == -4i32 { fail PaddleInstallError { message: "SHA-256 verification failed for Microsoft ONNX Runtime." } }
+    if rc1 != 0i32 { fail PaddleInstallError { message: "Failed to download Microsoft ONNX Runtime (code ${rc1})." } }
+
+    let rc2 = WinPlatform.https_download(
+        std.bytes.of_str(PADDLE_MODELS_URL).view_of(),
+        std.bytes.of_str(rapid_zip).view_of(),
+        std.bytes.of_str(PADDLE_MODELS_SHA256).view_of(),
+    )
+    if rc2 == -4i32 { fail PaddleInstallError { message: "SHA-256 verification failed for PP-OCRv5 models." } }
+    if rc2 != 0i32 { fail PaddleInstallError { message: "Failed to download PP-OCRv5 models (code ${rc2})." } }
+
+    let ort_bytes = try { std.sys.Fs.read(ort_zip)? } catch {
+        _ => fail PaddleInstallError { message: "Failed to read downloaded ONNX Runtime archive." }
+    }
+    let dll_bytes = zip_extract_entry(ort_bytes.view_of(), "onnxruntime-win-x64-1.20.1/lib/onnxruntime.dll")?
+    try { std.sys.Fs.write(std.path.join(dir, "onnxruntime.dll"), dll_bytes)? } catch {
+        _ => fail PaddleInstallError { message: "Failed to write onnxruntime.dll." }
+    }
+
+    let rapid_bytes = try { std.sys.Fs.read(rapid_zip)? } catch {
+        _ => fail PaddleInstallError { message: "Failed to read downloaded PP-OCRv5 archive." }
+    }
+    let model_names: [str; 4] = [
+        "ch_PP-OCRv5_mobile_det.onnx",
+        "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
+        "latin_PP-OCRv5_rec_mobile_infer.onnx",
+        "ppocrv5_latin_dict.txt",
+    ]
+    for name in model_names {
+        let data = zip_extract_entry(rapid_bytes.view_of(), "models/v5/${name}")?
+        try { std.sys.Fs.write(std.path.join(dir, name), data)? } catch {
+            _ => fail PaddleInstallError { message: "Failed to write ${name}." }
+        }
+    }
+
+    let _ = try std.sys.Fs.remove(ort_zip)
+    let _ = try std.sys.Fs.remove(rapid_zip)
+}

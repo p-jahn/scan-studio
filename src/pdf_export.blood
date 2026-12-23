@@ -1,0 +1,313 @@
+namespace scan_studio
+
+pub struct PdfExportError {
+    pub message: str
+}
+
+/// Inspects JPEG SOF0/SOF2 marker to determine component count (1 = DeviceGray, 3 = DeviceRGB).
+priv fn jpeg_components(jpeg: [u8]) -> u8 {
+    let i: u64 = 2u64
+    let n = jpeg.len
+    while i + 9u64 < n {
+        if jpeg[i] != 0xffu8 {
+            i += 1u64
+            continue
+        }
+        while i < n && jpeg[i] == 0xffu8 { i += 1u64 }
+        if i >= n { break }
+        let marker = jpeg[i]
+        i += 1u64
+        if marker == 0xd9u8 || marker == 0xdau8 { break }
+        if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 {
+            if i + 7u64 < n { return jpeg[i + 7u64] }
+            break
+        }
+        if i + 1u64 >= n { break }
+        let seg_len = (jpeg[i].to_u64() * 256u64) + jpeg[i + 1u64].to_u64()
+        if seg_len < 2u64 { break }
+        i += seg_len
+    }
+    3u8
+}
+
+priv fn fmt_f2(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac == 0u64 {
+        "${sign}${whole}"
+    } else if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Encodes UTF-8 text into a PDF WinAnsi hex string `<...>` so German umlauts (äöüßÄÖÜ) and ASCII work cleanly.
+priv fn pdf_winansi_hex(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('<')
+    for cp in s.chars() {
+        let b: u8 = if cp >= 32u32 && cp <= 126u32 {
+            cp.to_u8()
+        } else if cp >= 160u32 && cp <= 255u32 {
+            cp.to_u8()
+        } else if cp == 0x20ACu32 {
+            0x80u8
+        } else if cp == 0x2013u32 {
+            0x96u8
+        } else if cp == 0x2014u32 {
+            0x97u8
+        } else if cp == 0x201Cu32 {
+            0x93u8
+        } else if cp == 0x201Du32 {
+            0x94u8
+        } else if cp == 0x201Eu32 {
+            0x84u8
+        } else {
+            '?'
+        }
+        let hi = b / 16u8
+        let lo = b % 16u8
+        out.push_byte(hex_nibble(hi))
+        out.push_byte(hex_nibble(lo))
+    }
+    out.push_byte('>')
+    try { out.to_str()? } catch { std.Malformed { .. } => "<>" }
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn escape_pdf_literal(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '(' || b == ')' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Exact Adobe AFM glyph widths (in 1/1000 em) for standard PDF Type1 /Helvetica (ASCII 32..126).
+const HELV_ASCII_W: [u16; 95] = [
+    278u16, 278u16, 355u16, 556u16, 556u16, 889u16, 667u16, 191u16, 333u16, 333u16, 389u16, 584u16, 278u16, 333u16, 278u16, 278u16,
+    556u16, 556u16, 556u16, 556u16, 556u16, 556u16, 556u16, 556u16, 556u16, 556u16, 278u16, 278u16, 584u16, 584u16, 584u16, 556u16,
+    1015u16, 667u16, 667u16, 722u16, 722u16, 667u16, 611u16, 778u16, 722u16, 278u16, 500u16, 667u16, 556u16, 833u16, 722u16, 778u16,
+    667u16, 778u16, 722u16, 667u16, 611u16, 722u16, 667u16, 944u16, 667u16, 667u16, 611u16, 278u16, 278u16, 278u16, 469u16, 556u16,
+    333u16, 556u16, 556u16, 500u16, 556u16, 556u16, 278u16, 556u16, 556u16, 222u16, 222u16, 500u16, 222u16, 833u16, 556u16, 556u16,
+    556u16, 556u16, 333u16, 500u16, 278u16, 556u16, 500u16, 722u16, 500u16, 500u16, 500u16, 334u16, 260u16, 334u16, 584u16,
+]
+
+/// Returns exact standard PDF Type1 /Helvetica width of a UTF-8 string (in ems).
+priv fn helvetica_width_em(s: str) -> f64 {
+    let total: f64 = 0.0
+    for cp in s.chars() {
+        let w_milli: u16 = if cp >= 32u32 && cp <= 126u32 {
+            HELV_ASCII_W[(cp - 32u32).to_u64()]
+        } else {
+            match cp {
+                0x00C4u32 => 667u16 // Ä
+                0x00D6u32 => 778u16 // Ö
+                0x00DCu32 => 722u16 // Ü
+                0x00DFu32 => 611u16 // ß
+                0x00E4u32 => 556u16 // ä
+                0x00F6u32 => 556u16 // ö
+                0x00FCu32 => 556u16 // ü
+                0x00A7u32 => 556u16 // §
+                0x20ACu32 => 556u16 // €
+                0x2013u32 => 556u16 // –
+                0x2014u32 => 1000u16 // —
+                0x201Cu32 | 0x201Du32 | 0x201Eu32 => 333u16
+                _ => 556u16
+            }
+        }
+        total += w_milli.to_f64() / 1000.0
+    }
+    if total < 0.2 { 0.2 } else { total }
+}
+
+pub struct PdfPageInput {
+    pub jpeg: Vec<u8>
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub dpi: u32
+    pub rotation: u32
+    pub words: Vec<RecognizedWord>
+}
+
+/// Builds a complete PDF 1.4 document in memory with JPEG pages and optional invisible OCR text layer.
+/// Returns `(pdf_bytes, embedded_word_count)`.
+pub fn build_pdf_bytes(title: str, pages: [PdfPageInput], include_ocr: bool) -> (Vec<u8>, u64) fails { PdfExportError } {
+    if pages.len == 0u64 {
+        fail PdfExportError { message: "The document does not contain any pages yet." }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    offsets.push(0u64) // obj 0 (free)
+
+    out.push_str("%PDF-1.4\n%")
+    out.push_byte(0xe2u8)
+    out.push_byte(0xe3u8)
+    out.push_byte(0xcfu8)
+    out.push_byte(0xd3u8)
+    out.push_byte('\n')
+
+    // Object numbering:
+    // 1: Catalog
+    // 2: Pages
+    // 3: Font (Helvetica / WinAnsiEncoding)
+    // 4: Info
+    // For each page i (0..N-1):
+    //   base = 5 + i * 3
+    //   base + 0: Page
+    //   base + 1: Image XObject (/DCTDecode)
+    //   base + 2: Content Stream
+    let n = pages.len
+    let total_objs = 4u64 + n * 3u64
+    for _ in 0..total_objs { offsets.push(0u64) }
+
+    // Obj 1: Catalog
+    offsets[1u64] = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // Obj 2: Pages
+    offsets[2u64] = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [")
+    for i in 0..n {
+        let p_obj = 5u64 + i * 3u64
+        out.push_str(" ${p_obj} 0 R")
+    }
+    out.push_str(" ] /Count ${n} >>\nendobj\n")
+
+    // Obj 3: Font
+    offsets[3u64] = out.len()
+    out.push_str("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    // Obj 4: Info
+    offsets[4u64] = out.len()
+    let safe_title = escape_pdf_literal(title)
+    out.push_str("4 0 obj\n<< /Creator (Scan Studio) /Title (${safe_title}) >>\nendobj\n")
+
+    let embedded_words: u64 = 0u64
+
+    for i in 0..n {
+        let p = pages[i]
+        let p_obj = 5u64 + i * 3u64
+        let img_obj = p_obj + 1u64
+        let content_obj = p_obj + 2u64
+
+        let dpi_f = if p.dpi == 0u32 { 300.0 } else { p.dpi.to_f64() }
+        let w_pt = p.pixel_width.to_f64() * 72.0 / dpi_f
+        let h_pt = p.pixel_height.to_f64() * 72.0 / dpi_f
+        let sideways = p.rotation == 90u32 || p.rotation == 270u32
+        let media_w = if sideways { h_pt } else { w_pt }
+        let media_h = if sideways { w_pt } else { h_pt }
+
+        // Obj p_obj: Page
+        offsets[p_obj] = out.len()
+        out.push_str("${p_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmt_f2(media_w)} ${fmt_f2(media_h)}] /Resources << /XObject << /Im0 ${img_obj} 0 R >> /Font << /F1 3 0 R >> >> /Contents ${content_obj} 0 R >>\nendobj\n")
+
+        // Obj img_obj: JPEG XObject
+        let comps = jpeg_components(p.jpeg.view_of())
+        let cs = if comps == 1u8 { "/DeviceGray" } else { "/DeviceRGB" }
+        offsets[img_obj] = out.len()
+        out.push_str("${img_obj} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${p.pixel_width} /Height ${p.pixel_height} /ColorSpace ${cs} /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.len()} >>\nstream\n")
+        out.push_bytes(p.jpeg.view_of())
+        out.push_str("\nendstream\nendobj\n")
+
+        // Build content stream
+        let cs_buf = std.bytes.Bytes.new()
+        cs_buf.push_str("q\n")
+        // Rotate clockwise in PDF bottom-left coordinate system
+        match p.rotation {
+            90u32 => cs_buf.push_str("0 -1 1 0 0 ${fmt_f2(w_pt)} cm\n")
+            180u32 => cs_buf.push_str("-1 0 0 -1 ${fmt_f2(w_pt)} ${fmt_f2(h_pt)} cm\n")
+            270u32 => cs_buf.push_str("0 1 -1 0 ${fmt_f2(h_pt)} 0 cm\n")
+            _ => {}
+        }
+        cs_buf.push_str("${fmt_f2(w_pt)} 0 0 ${fmt_f2(h_pt)} 0 0 cm\n/Im0 Do\n")
+
+        if include_ocr && !p.words.is_empty() {
+            let scale = 72.0 / dpi_f
+            cs_buf.push_str("Q\nq\n")
+            match p.rotation {
+                90u32 => cs_buf.push_str("0 -1 1 0 0 ${fmt_f2(w_pt)} cm\n")
+                180u32 => cs_buf.push_str("-1 0 0 -1 ${fmt_f2(w_pt)} ${fmt_f2(h_pt)} cm\n")
+                270u32 => cs_buf.push_str("0 1 -1 0 ${fmt_f2(h_pt)} 0 cm\n")
+                _ => {}
+            }
+            for word in p.words {
+                let txt = word.text.trim()
+                if txt.is_empty() || word.bounds.width <= 0.0 || word.bounds.height <= 0.0 { continue }
+                let x_pt = word.bounds.x * scale
+                let bh_pt = word.bounds.height * scale
+                let bw_pt = word.bounds.width * scale
+                // PDF Tm positions the baseline (~18% above the bottom of the bounding box for Helvetica).
+                let y_pt = h_pt - (word.bounds.y + word.bounds.height * 0.82) * scale
+                let font_sz = if bh_pt < 4.0 { 4.0 } else { bh_pt * 1.05 }
+                let est_w = helvetica_width_em(txt) * font_sz
+                let tz = if est_w > 0.1 { (bw_pt / est_w) * 100.0 } else { 100.0 }
+                let clamped_tz = std.num.clamp<f64>(tz, 20.0, 500.0)
+                let hex = pdf_winansi_hex(txt)
+                cs_buf.push_str("BT 3 Tr /F1 ${fmt_f2(font_sz)} Tf ${fmt_f2(clamped_tz)} Tz 1 0 0 1 ${fmt_f2(x_pt)} ${fmt_f2(y_pt)} Tm ${hex} Tj ET\n")
+                embedded_words += 1u64
+            }
+        }
+        cs_buf.push_str("Q\n")
+
+        // Obj content_obj: Content stream
+        offsets[content_obj] = out.len()
+        out.push_str("${content_obj} 0 obj\n<< /Length ${cs_buf.len()} >>\nstream\n")
+        out.push_bytes(cs_buf.view_of())
+        out.push_str("endstream\nendobj\n")
+    }
+
+    // Xref table
+    let xref_pos = out.len()
+    out.push_str("xref\n0 ${total_objs + 1u64}\n0000000000 65535 f \n")
+    for idx in 1..(total_objs + 1u64) {
+        let off = offsets[idx]
+        out.push_str("${pad10(off)} 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${total_objs + 1u64} /Root 1 0 R /Info 4 0 R >>\nstartxref\n${xref_pos}\n%%EOF\n")
+
+    (std.bytes.Bytes.into_vec(move out), embedded_words)
+}
+
+priv fn pad10(n: u64) -> str {
+    let s = "${n}"
+    let out = std.bytes.Bytes.new()
+    if s.len() < 10u64 {
+        for _ in 0..(10u64 - s.len()) { out.push_byte('0') }
+    }
+    out.push_str(s)
+    try { out.to_str()? } catch { std.Malformed { .. } => "0000000000" }
+}
+
+pub fn save_pdf_file(path: str, title: str, pages: [PdfPageInput], include_ocr: bool, overwrite: bool) -> u64 needs { std.sys.Fs } fails { PdfExportError } {
+    if !overwrite && (std.sys.Fs.exists(path) ?? false) {
+        fail PdfExportError { message: "file_exists: The target already exists." }
+    }
+    let (bytes, word_count) = build_pdf_bytes(title, pages, include_ocr)?
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(dir)
+        }
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail PdfExportError { message: "Failed to write PDF file: ${path}" }
+    }
+    word_count
+}

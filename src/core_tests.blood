@@ -1,0 +1,128 @@
+namespace scan_studio
+
+test "normalize_address accepts valid http/https and rejects paths/queries" {
+    assert normalize_address("http://192.168.1.20")? == "http://192.168.1.20/"
+    assert normalize_address("https://192.168.1.20:443/")? == "https://192.168.1.20:443/"
+    assert (try normalize_address("ftp://192.168.1.20")).is_err()
+    assert (try normalize_address("http://192.168.1.20/eSCL")).is_err()
+    assert (try normalize_address("http://user@192.168.1.20")).is_err()
+    assert (try normalize_address("http://192.168.1.20/?a=1")).is_err()
+}
+
+test "parse_capabilities_xml parses DeskJet 2700 capabilities" {
+    let sample = """
+    <scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+      <pwg:Version>2.63</pwg:Version>
+      <pwg:MakeAndModel>DeskJet 2700 All-in-One Printer series</pwg:MakeAndModel>
+      <scan:UUID>12345678-aaaa-bbbb-cccc-1234567890ab</scan:UUID>
+      <scan:Platen>
+        <scan:PlatenInputCaps>
+          <scan:MaxWidth>2550</scan:MaxWidth>
+          <scan:MaxHeight>3508</scan:MaxHeight>
+          <scan:SettingProfiles>
+            <scan:SettingProfile>
+              <scan:ColorModes>
+                <scan:ColorMode>Grayscale8</scan:ColorMode>
+                <scan:ColorMode>RGB24</scan:ColorMode>
+              </scan:ColorModes>
+              <scan:DocumentFormats>
+                <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+              </scan:DocumentFormats>
+              <scan:SupportedResolutions>
+                <scan:DiscreteResolutions>
+                  <scan:DiscreteResolution><scan:XResolution>300</scan:XResolution><scan:YResolution>300</scan:YResolution></scan:DiscreteResolution>
+                  <scan:DiscreteResolution><scan:XResolution>75</scan:XResolution><scan:YResolution>75</scan:YResolution></scan:DiscreteResolution>
+                </scan:DiscreteResolutions>
+              </scan:SupportedResolutions>
+            </scan:SettingProfile>
+          </scan:SettingProfiles>
+        </scan:PlatenInputCaps>
+      </scan:Platen>
+    </scan:ScannerCapabilities>
+    """
+    let caps = parse_capabilities_xml(sample)?
+    assert caps.model == "DeskJet 2700 All-in-One Printer series"
+    assert caps.version == "2.63"
+    assert caps.max_width == 2550u32
+    assert caps.max_height == 3508u32
+    assert caps.resolutions.len() == 2u64
+    assert caps.resolutions[0u64] == 75u32
+    assert caps.resolutions[1u64] == 300u32
+    assert caps.color_modes.len() == 2u64
+    assert caps.color_modes[0u64] == "RGB24"
+    assert caps.color_modes[1u64] == "Grayscale8"
+    assert caps.uuid is .Some("12345678-aaaa-bbbb-cccc-1234567890ab")
+}
+
+test "image adjustments and rotation preserve dimensions and adjust pixels" {
+    let px: Vec<u8> = [100u8, 120u8, 140u8, 255u8, 50u8, 60u8, 70u8, 255u8]
+    let img = image.Image { w: 2u32, h: 1u32, pixels: px }
+    let brighter = apply_adjustments_rgba(img, ImageAdjustments { brightness: 20i32, contrast: 0i32, saturation: 0i32 })
+    assert brighter.pixels[0u64] > 140u8
+    let rot = rotate_rgba(img, 90u32)
+    assert rot.w == 1u32
+    assert rot.h == 2u32
+}
+
+test "pdf export produces valid PDF with JPEG XObject and invisible OCR text" {
+    let px: Vec<u8> = []
+    for _ in 0..(8u64 * 8u64) {
+        px.push(200u8)
+        px.push(150u8)
+        px.push(100u8)
+        px.push(255u8)
+    }
+    let img = image.Image { w: 8u32, h: 8u32, pixels: px }
+    let jpeg = image.jpeg_encode_420(img, 85u32)?
+    let words: Vec<RecognizedWord> = [
+        RecognizedWord { text: "Hallo", bounds: WordBounds { x: 1.0, y: 1.0, width: 4.0, height: 2.0 } }
+        RecognizedWord { text: "Größe", bounds: WordBounds { x: 1.0, y: 4.0, width: 5.0, height: 2.0 } }
+    ]
+    let page = PdfPageInput {
+        jpeg: jpeg
+        pixel_width: 8u32
+        pixel_height: 8u32
+        dpi: 75u32
+        rotation: 0u32
+        words: words
+    }
+    let (pdf_bytes, count) = build_pdf_bytes("TestDoc", [page], true)?
+    assert count == 2u64
+    assert pdf_bytes.len() > 200u64
+    assert pdf_bytes[0u64] == '%'
+    assert pdf_bytes[1u64] == 'P'
+    assert pdf_bytes[2u64] == 'D'
+    assert pdf_bytes[3u64] == 'F'
+}
+
+test "document add, remove, restore, reorder, and save lifecycle" {
+    provide { WinPlatform } {
+        let px: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
+        let img = image.Image { w: 1u32, h: 1u32, pixels: px }
+        let jpeg = image.jpeg_encode_420(img, 80u32)?
+        let doc = doc_new("doc1")
+        doc_add_page(mut doc, page_from_jpeg("p1", move jpeg.clone(), 75u32, "RGB24", "en-US")?)
+        doc_add_page(mut doc, page_from_jpeg("p2", move jpeg, 75u32, "RGB24", "en-US")?)
+        assert doc_active_count(doc) == 2u64
+        doc_reorder_active(mut doc, ["p2", "p1"])?
+        let ids = doc_active_ids(doc)
+        assert ids[0u64] == "p2"
+        assert ids[1u64] == "p1"
+        doc_remove_pages(mut doc, ["p2"])?
+        assert doc_active_count(doc) == 1u64
+        assert doc_removed_count(doc) == 1u64
+        doc_restore_pages(mut doc, ["p2"])?
+        assert doc_active_count(doc) == 2u64
+        doc_remove_pages(mut doc, ["p1"])?
+        doc_mark_saved(mut doc)
+        assert doc_removed_count(doc) == 0u64
+        assert !doc.dirty
+    }
+}
+
+test "expected_scan_seconds returns timing for DeskJet 2700" {
+    let t1 = expected_scan_seconds("DeskJet 2700 All-in-One Printer series", 2550u32, 3508u32, 75u32, "RGB24", true, true)
+    assert t1 is .Some(_)
+    let t2 = expected_scan_seconds("Other Scanner", 2550u32, 3508u32, 75u32, "RGB24", true, true)
+    assert t2 is .None
+}

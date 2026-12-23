@@ -1,0 +1,782 @@
+namespace scan_studio
+
+@derive(Copy, Eq)
+pub enum WinId { Main }
+
+@derive(Eq)
+pub enum UiMsg {
+    SelectTab(u64)
+    OpenPicker
+    ClosePicker
+    SearchDevices
+    SelectDiscovered(u64)
+    UseDiscovered
+    ManualAddrChanged(str)
+    ApplyManualAddr
+    PickDpi(u64)
+    PickColor(u64)
+    PickArea(u64)
+    StartPreview
+    StartScan
+    CancelOp
+    SelectPage(u64)
+    RotatePage
+    MovePageUp
+    MovePageDown
+    DeletePage
+    ToggleRemovedList
+    RestorePage(str)
+    NewDoc
+    SavePdf
+    SetBrightness(f32)
+    SetContrast(f32)
+    SetSaturation(f32)
+    ResetCorrections
+    ToggleOcr
+    PickOcrBackend(u64)
+    PickOcrLang(u64)
+    DownloadPaddle
+    RunOcrNow
+    RefreshStatus
+    ToggleMcp
+    PickMcpTransport(u64)
+    CopyMcpConfig
+    PollTick
+    ProbeTick
+    HideToTray
+    Quit
+}
+
+pub enum BgCmd {
+    Probe
+    Discover
+    RefreshStatus
+    Scan { settings: ScanSettings }
+    OcrPage { page_id: str }
+    InstallPaddle
+    ExportPdf { path: str, include_ocr: bool }
+    Shutdown
+}
+
+pub enum BgEvent {
+    Discovered { devices: Vec<PrinterDevice>, error: Option<str> }
+    PaddleInstalled { ok: bool, error: Option<str> }
+    PreviewUpdated
+    StatusUpdated
+    ErrorMsg { text: str }
+}
+
+pub struct UiState {
+    pub lang: Lang
+    pub dark: bool
+    pub accent_rgb: u32 = 0x0078D4u32
+    pub hidden_in_tray: bool = false
+    pub tab: u64 = 0u64
+    pub selected_dpi_idx: u64 = 0u64
+    pub selected_color_idx: u64 = 0u64
+    pub selected_area_idx: u64 = 0u64
+    pub selected_page_id: Option<str> = .None
+    pub showing_preview: bool = false
+    pub show_removed: bool = false
+    pub picker_open: bool = false
+    pub picker_auto_select: bool = false
+    pub picker_searching: bool = false
+    pub picker_status: str = ""
+    pub discovered: Vec<PrinterDevice> = []
+    pub picker_sel: Option<u64> = .None
+    pub manual_addr: str = ""
+
+    // Cached snapshot of SessionState for lock-free draw()
+    pub device_name: str = ""
+    pub device_addr: str = ""
+    pub connected: bool = false
+    pub has_device: bool = false
+    pub conn_error: str = ""
+    pub caps_resolutions: Vec<u32> = [75u32, 100u32, 200u32, 300u32]
+    pub caps_color_modes: Vec<str> = ["RGB24", "Grayscale8"]
+    pub caps_summary: str = ""
+    pub printer_status: str = ""
+    pub scanner_status: str = ""
+    pub ink_status: str = ""
+    pub cal_status: str = ""
+    pub status_msg: str = ""
+    pub busy: bool = false
+    pub progress_pct: Option<u32> = .None
+    pub doc_dirty: bool = false
+    pub ocr_enabled: bool = true
+    pub active_pages: Vec<PageSummary> = []
+    pub removed_pages: Vec<PageSummary> = []
+
+    // Currently displayed page details
+    pub cur_title: str = ""
+    pub cur_info: str = ""
+    pub cur_brightness: i32 = 0i32
+    pub cur_contrast: i32 = 0i32
+    pub cur_saturation: i32 = 0i32
+    pub cur_is_color: bool = true
+    pub cur_ocr_backend: OcrBackend = .Windows
+    pub cur_ocr_lang: str = "en-US"
+    pub cur_ocr_status: str = ""
+    pub cur_ocr_words: u64 = 0u64
+    pub cur_ocr_sample: str = ""
+    pub cur_ocr_missing: bool = false
+    pub hovered_ocr_word: str = ""
+    pub hover_x: f32 = 0.0
+    pub hover_y: f32 = 0.0
+    pub paddle_installed: bool = false
+    pub paddle_downloading: bool = false
+    pub paddle_error: str = ""
+
+    // GPU preview image handle
+    pub preview_img: Option<ui.ImageId> = .None
+    pub preview_w: u32 = 0u32
+    pub preview_h: u32 = 0u32
+    pub preview_dirty: bool = false
+    pub last_preview_key: str = ""
+    pub img_rect_x: f32 = 0.0
+    pub img_rect_y: f32 = 0.0
+    pub img_rect_w: f32 = 0.0
+    pub img_rect_h: f32 = 0.0
+
+    // MCP UI state
+    pub mcp_settings: LocalMcpSettings
+    pub mcp_status: str = ""
+    pub mcp_transport_idx: u64 = 0u64
+    pub exe_path: str = "ScanStudio.exe"
+}
+
+pub struct PageSummary {
+    pub id: str
+    pub number: u64
+    pub label: str
+    pub detail: str
+}
+
+priv fn ui_theme_token(dark: bool) -> ui.tokens.Theme {
+    if dark { .Dark } else { .Light }
+}
+
+priv fn ui_palette(dark: bool) -> ui.Theme {
+    if dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+/// Syncs lightweight UI snapshot fields from the shared `SessionState`.
+pub fn sync_ui_from_session(mut u: UiState, shared: std.sync.Shared<std.sync.Mutex<SessionState>>) {
+    std.sync.Shared.with_mutex(shared, { s =>
+        u.has_device = s.device is .Some(_)
+        u.connected = s.capabilities is .Some(_)
+        u.conn_error = s.connection_error.clone()
+        u.device_name = if s.device is .Some(d) { device_display_name(d, u.lang) } else { t(u.lang, "NoDevice") }
+        u.device_addr = if s.device is .Some(d) { d.address.clone() } else { t(u.lang, "NoDevice") }
+        if s.capabilities is .Some(c) {
+            if c.resolutions != u.caps_resolutions {
+                u.caps_resolutions = c.resolutions.clone()
+                let idx_300: u64 = 0u64
+                for i in 0..u.caps_resolutions.len() {
+                    if u.caps_resolutions[i] == 300u32 { idx_300 = i }
+                }
+                u.selected_dpi_idx = idx_300
+            }
+            if c.color_modes != u.caps_color_modes {
+                u.caps_color_modes = c.color_modes.clone()
+                u.selected_color_idx = 0u64
+            }
+            let dpi_parts: Vec<str> = []
+            for d in c.resolutions { dpi_parts.push("${d}") }
+            let cm_parts: Vec<str> = []
+            for m in c.color_modes {
+                cm_parts.push(if m == "RGB24" { t(u.lang, "Color") } else { t(u.lang, "Grayscale") })
+            }
+            u.caps_summary = "${std.text.join(dpi_parts, ", ")} DPI · ${std.text.join(cm_parts, ", ")}"
+        } else {
+            u.caps_summary = t(u.lang, "OfflineNoData")
+        }
+        if s.status is .Some(st) {
+            u.printer_status = if st.printer == "ready" { t(u.lang, "Ready") } else { st.printer.clone() }
+            u.scanner_status = if st.scanner == "Idle" { t(u.lang, "Idle") } else if st.scanner == "Processing" { t(u.lang, "Busy") } else { st.scanner.clone() }
+            u.ink_status = st.ink.clone()
+            u.cal_status = if st.calibration == "CalibrationRequired" { t(u.lang, "CalibrationRequired") } else if st.calibration == "CalibrationNotRequired" { t(u.lang, "CalibrationNotRequired") } else { st.calibration.clone() }
+        } else {
+            u.printer_status = t(u.lang, "OfflineNoData")
+            u.scanner_status = t(u.lang, "OfflineNoData")
+            u.ink_status = t(u.lang, "OfflineNoData")
+            u.cal_status = t(u.lang, "OfflineNoData")
+        }
+        u.status_msg = s.message.clone()
+        u.busy = s.busy
+        u.progress_pct = s.progress_percent
+        u.doc_dirty = s.doc.dirty
+        u.ocr_enabled = s.doc.ocr_enabled
+
+        let prev_active_len = u.active_pages.len()
+        u.active_pages.clear()
+        u.removed_pages.clear()
+        for p in s.doc.pages {
+            if p.removed {
+                u.removed_pages.push(PageSummary { id: p.id.clone(), number: 0u64, label: p.id.clone(), detail: page_detail(p, u.lang) })
+            } else {
+                let lbl = if u.lang is .De { "Seite ${p.number}" } else { "Page ${p.number}" }
+                u.active_pages.push(PageSummary { id: p.id.clone(), number: p.number, label: lbl, detail: page_detail(p, u.lang) })
+            }
+        }
+
+        if u.active_pages.len() > prev_active_len && !u.active_pages.is_empty() {
+            u.showing_preview = false
+            u.selected_page_id = .Some(u.active_pages[u.active_pages.len() - 1u64].id.clone())
+        } else if !u.showing_preview {
+            let valid = if u.selected_page_id is .Some(sid) {
+                doc_find_index(s.doc, sid, false) is .Some(_)
+            } else {
+                false
+            }
+            if !valid {
+                u.selected_page_id = if !u.active_pages.is_empty() { .Some(u.active_pages[0u64].id.clone()) } else { .None }
+            }
+        }
+
+        // Current page metadata & preview cache key
+        let shown: Option<ScanPage> = if u.showing_preview {
+            if s.quick_preview is .Some(qp) { .Some(qp.clone()) } else { .None }
+        } else if u.selected_page_id is .Some(sid) {
+            if doc_find_index(s.doc, sid, false) is .Some(idx) { .Some(s.doc.pages[idx].clone()) } else { .None }
+        } else {
+            .None
+        }
+
+        if shown is .Some(p) {
+            u.cur_title = if u.showing_preview {
+                t(u.lang, "PreviewNotInPdf")
+            } else if u.lang is .De {
+                "Seite ${p.number} von ${u.active_pages.len()}"
+            } else {
+                "Page ${p.number} of ${u.active_pages.len()}"
+            }
+            let cm = if p.color_mode == "RGB24" { t(u.lang, "Color") } else { t(u.lang, "Grayscale") }
+            u.cur_info = "${p.dpi} DPI · ${cm} · ${p.pixel_width} × ${p.pixel_height} px"
+            u.cur_brightness = p.adjustments.brightness
+            u.cur_contrast = p.adjustments.contrast
+            u.cur_saturation = p.adjustments.saturation
+            u.cur_is_color = p.color_mode == "RGB24"
+            u.cur_ocr_backend = p.ocr_backend
+            u.cur_ocr_lang = p.ocr_language.clone()
+            let ocr_tag = if u.ocr_enabled && !u.showing_preview {
+                if p.ocr is .Some(o) { "on:${o.words.len()}" } else { "on:none" }
+            } else {
+                "off"
+            }
+            if !u.ocr_enabled {
+                u.cur_ocr_status = t(u.lang, "OcrOff")
+                u.cur_ocr_words = 0u64
+                u.cur_ocr_sample = ""
+                u.cur_ocr_missing = false
+            } else if p.ocr is .Some(o) {
+                u.cur_ocr_words = o.words.len()
+                u.cur_ocr_missing = false
+                u.cur_ocr_status = if u.lang is .De { "${o.words.len()} Wörter erkannt" } else { "${o.words.len()} words recognized" }
+                let sample_parts: Vec<str> = []
+                let limit = std.num.min<u64>(18u64, o.words.len())
+                for i in 0..limit { sample_parts.push(o.words[i].text.clone()) }
+                u.cur_ocr_sample = std.text.join(sample_parts, " ")
+            } else {
+                u.cur_ocr_words = 0u64
+                u.cur_ocr_missing = !u.showing_preview
+                u.cur_ocr_status = if u.showing_preview { t(u.lang, "OcrSelectPage") } else { t(u.lang, "OcrRecognizing") }
+                u.cur_ocr_sample = ""
+            }
+            let key = "${p.id}:${p.rotation}:${p.adjustments.brightness}:${p.adjustments.contrast}:${p.adjustments.saturation}:${ocr_tag}"
+            if key != u.last_preview_key {
+                u.last_preview_key = key
+                u.preview_dirty = true
+            }
+        } else {
+            u.cur_title = t(u.lang, "NoPage")
+            u.cur_info = ""
+            u.cur_brightness = 0i32
+            u.cur_contrast = 0i32
+            u.cur_saturation = 0i32
+            u.cur_ocr_status = if u.ocr_enabled { t(u.lang, "OcrSelectPage") } else { t(u.lang, "OcrOff") }
+            u.cur_ocr_words = 0u64
+            u.cur_ocr_sample = ""
+            if !u.last_preview_key.is_empty() {
+                u.last_preview_key = ""
+                u.preview_dirty = true
+            }
+        }
+    })
+}
+
+/// Uploads the currently selected page's RGBA preview to the D3D12 window if dirty.
+pub fn upload_preview_if_needed(
+    mut u: UiState,
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    mut win: ui.Window,
+) needs { ui.WindowHost } {
+    if !u.preview_dirty { return }
+    u.preview_dirty = false
+    let rgba_opt: Option<image.Image> = std.sync.Shared.with_mutex(shared, { s =>
+        if u.showing_preview {
+            if s.quick_preview is .Some(qp) { return .Some(page_display_rgba(qp, false)) }
+            return .None
+        }
+        if u.selected_page_id is .Some(sid) {
+            if doc_find_index(s.doc, sid, false) is .Some(idx) {
+                return .Some(page_display_rgba(s.doc.pages[idx], s.doc.ocr_enabled))
+            }
+        }
+        .None
+    })
+    match rgba_opt {
+        .Some(img) => {
+            u.preview_w = img.w
+            u.preview_h = img.h
+            let next_id = if u.preview_img is .Some(old_id) {
+                win.replace_image(old_id, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            } else {
+                win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            }
+            u.preview_img = .Some(next_id)
+        }
+        .None => {
+            if u.preview_img is .Some(old_id) {
+                win.release_image(old_id)
+                u.preview_img = .None
+            }
+            u.preview_w = 0u32
+            u.preview_h = 0u32
+        }
+    }
+}
+
+pub fn draw_app(_win: WinId, s: UiState, mut v: ui.View<UiMsg>) {
+    let theme = ui_theme_token(s.dark)
+    let pal = ui_palette(s.dark)
+    let accent = accent_color(s.accent_rgb)
+    let accent_fg = accent_on_color(s.accent_rgb)
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg), pad: ui.Insets.xy(20.0, 14.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(pal.text) })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.muted) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(pal.border)
+        pad: ui.Insets.all(14.0)
+    })
+
+    v.stack("window_stack", ui.Box { h: .Fill }) { mut v =>
+        v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+            // Header
+            v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                v.col("title_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("app_title", "Scan Studio", title_st)
+                    v.text("dev_name", s.device_name, muted_st)
+                }
+                let badge_lbl = if s.connected { t(s.lang, "Connected") } else if s.has_device { t(s.lang, "Offline") } else { t(s.lang, "NotConnected") }
+                let badge_tone: ui.kit.BadgeTone = if s.connected { .Ok } else if s.has_device { .Warn } else { .Neutral }
+                ui.kit.badge(mut v, "conn_badge", badge_lbl, badge_tone, theme)
+                ui.kit.button(mut v, "choose_dev", t(s.lang, "ChooseDevice"), ui.kit.ButtonStyle { kind: .Secondary, disabled: s.busy }, theme, .OpenPicker)
+            }
+
+            // Tabs
+            let tab_labels: [str; 3] = [t(s.lang, "ScanTab"), t(s.lang, "Diagnostics"), t(s.lang, "AutomationTab")]
+            accent_tabs(mut v, "main_tabs", tab_labels, s.tab, pal, accent) { idx => .SelectTab(idx) }
+
+            // Tab body
+            if s.tab == 0u64 {
+                draw_scan_tab(s, mut v, theme, pal, accent, accent_fg, heading_st, muted_st, card_st)
+            } else if s.tab == 1u64 {
+                draw_diagnostics_tab(s, mut v, theme, accent, accent_fg, heading_st, muted_st, card_st)
+            } else {
+                draw_mcp_tab(s, mut v, theme, pal, accent, accent_fg, heading_st, muted_st, card_st)
+            }
+
+            // Footer status bar
+            ui.kit.divider_h(mut v, "foot_div", theme)
+            v.row("footer", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                let status_line = if s.busy && s.progress_pct is .Some(pct) {
+                    "${s.status_msg} · ${pct} %"
+                } else {
+                    s.status_msg
+                }
+                v.text("status_txt", status_line, muted_st)
+                v.space()
+                if s.busy {
+                    let frac = (s.progress_pct ?? 50u32).to_f32() / 100.0
+                    accent_progress(mut v, "busy_bar", frac, 140.0, pal, accent)
+                    ui.kit.button(mut v, "cancel_btn", t(s.lang, "Cancel"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, .CancelOp)
+                }
+            }
+        }
+
+        // Floating OCR word tooltip anchored above the hovered word (non-blocking overlay)
+        if !s.picker_open && !s.hovered_ocr_word.is_empty() {
+            let win_w = v.width()
+            let tx = std.num.clamp<f32>(s.hover_x - 36.0, 12.0, std.num.max<f32>(12.0, win_w - 220.0))
+            let ty = std.num.max<f32>(8.0, s.hover_y - 34.0)
+            let layer_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                pad: ui.Insets { left: tx, top: ty, right: 0.0, bottom: 0.0 }
+            })
+            let tip_st = v.style(ui.Style {
+                bg: .Some(pal.surface)
+                border_w: 1.0
+                border: .Some(accent)
+                radius: 6.0
+                pad: ui.Insets.xy(10.0, 5.0)
+                shadow_blur: 8.0
+                shadow_dy: 2.0
+                shadow_alpha: 0.35
+            })
+            let tip_txt = v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                color: .Some(pal.text)
+            })
+            v.col("ocr_tip_layer", ui.Box { h: .Fill, align: .Start, justify: .Start, style: layer_st }) { mut v =>
+                v.row("ocr_tip_box", ui.Box { w: .Hug, style: tip_st }) { mut v =>
+                    v.text("ocr_tip_txt", s.hovered_ocr_word, tip_txt)
+                }
+            }
+        }
+
+        // Device Picker Overlay
+        if s.picker_open {
+            draw_device_picker_overlay(s, mut v, theme, pal, accent, accent_fg, heading_st, muted_st)
+        }
+    }
+}
+
+priv fn draw_scan_tab(
+    s: UiState,
+    mut v: ui.View<UiMsg>,
+    theme: ui.tokens.Theme,
+    pal: ui.Theme,
+    accent: ui.Color,
+    accent_fg: ui.Color,
+    heading_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    card_st: ui.StyleId,
+) {
+    let idle = !s.busy
+    let can_scan = idle && s.connected
+    let has_selected = s.selected_page_id is .Some(_) && !s.showing_preview
+    // Reading v.width()/v.height() triggers immediate live relayout while dragging the window edge.
+    let win_w = v.width()
+    let win_h = v.height()
+    let frame_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(pal.border)
+        pad: ui.Insets.all(12.0)
+        clip_children: true
+    })
+
+    v.col("scan_tab", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("scan_cols", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            // Left: Scan settings
+            v.col("left_panel", ui.Box { w: .Fixed { pt: 235.0 }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                v.text("set_hdr", t(s.lang, "ScanSettings"), heading_st)
+                v.text("dpi_lbl", t(s.lang, "ResolutionDpi"), muted_st)
+                v.col("dpi_grid", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("dpi_row_0", ui.Box { gap: 4.0 }) { mut v =>
+                        let end0 = std.num.min<u64>(3u64, s.caps_resolutions.len())
+                        for i in 0..end0 {
+                            let dpi = s.caps_resolutions[i]
+                            if i == s.selected_dpi_idx {
+                                accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, true, true, !can_scan, .PickDpi(i))
+                            } else {
+                                ui.kit.button(mut v, "dpi_${i}", "${dpi}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: !can_scan }, theme, .PickDpi(i))
+                            }
+                        }
+                    }
+                    if s.caps_resolutions.len() > 3u64 {
+                        v.row("dpi_row_1", ui.Box { gap: 4.0 }) { mut v =>
+                            for i in 3..s.caps_resolutions.len() {
+                                let dpi = s.caps_resolutions[i]
+                                if i == s.selected_dpi_idx {
+                                    accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, true, true, !can_scan, .PickDpi(i))
+                                } else {
+                                    ui.kit.button(mut v, "dpi_${i}", "${dpi}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: !can_scan }, theme, .PickDpi(i))
+                                }
+                            }
+                        }
+                    }
+                }
+                v.text("col_lbl", t(s.lang, "ColorMode"), muted_st)
+                let col_labels: [str; 2] = [t(s.lang, "Color"), t(s.lang, "Grayscale")]
+                ui.kit.segments(mut v, "col_seg", col_labels, s.selected_color_idx, 205.0, theme) { i => .PickColor(i) }
+
+                v.text("area_lbl", t(s.lang, "ScanArea"), muted_st)
+                let area_labels: [str; 2] = ["A4", t(s.lang, "EntireGlass")]
+                ui.kit.segments(mut v, "area_seg", area_labels, s.selected_area_idx, 205.0, theme) { i => .PickArea(i) }
+
+                ui.kit.divider_h(mut v, "scan_div", theme)
+                ui.kit.button(mut v, "preview_btn", t(s.lang, "Preview"), ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !can_scan }, theme, .StartPreview)
+                accent_button(mut v, "scan_btn", t(s.lang, "ScanPage"), accent, accent_fg, true, false, !can_scan, .StartScan)
+                v.text("prev_hint", t(s.lang, "PreviewHintDefault"), muted_st)
+                v.text("plat_hint", t(s.lang, "PlatenHint"), muted_st)
+            }
+
+            // Center: Preview + Image Corrections
+            v.col("center_panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.row("prev_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("prev_title", s.cur_title, heading_st)
+                    v.space()
+                    ui.kit.button(mut v, "rot_btn", t(s.lang, "Rotate"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !(idle && has_selected) }, theme, .RotatePage)
+                }
+
+                // Preview frame (clipped so image never overflows its container)
+                v.col("prev_frame", ui.Box { h: .Fill, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+                    if s.preview_img is .Some(img_id) && s.preview_w > 0u32 && s.preview_h > 0u32 {
+                        let max_w = std.num.max<f32>(200.0, win_w - 235.0 - 245.0 - 116.0)
+                        let max_h = std.num.max<f32>(180.0, win_h - 460.0)
+                        let sx = max_w / s.preview_w.to_f32()
+                        let sy = max_h / s.preview_h.to_f32()
+                        let sc = if sx < sy { sx } else { sy }
+                        let dw = s.preview_w.to_f32() * sc
+                        let dh = s.preview_h.to_f32() * sc
+                        v.image("scan_img", ui.Size { w: dw, h: dh }, img_id)
+                    } else {
+                        v.text("empty_txt", t(s.lang, "EmptyDocument"), muted_st)
+                    }
+                }
+
+                if !s.cur_info.is_empty() {
+                    v.text("img_info", s.cur_info, muted_st)
+                }
+
+                // Image corrections
+                v.col("corr_card", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                    v.row("corr_hdr", ui.Box { align: .Center }) { mut v =>
+                        v.text("corr_title", t(s.lang, "ImageCorrection"), heading_st)
+                        v.space()
+                        let neutral = s.cur_brightness == 0i32 && s.cur_contrast == 0i32 && s.cur_saturation == 0i32
+                        ui.kit.button(mut v, "reset_corr", t(s.lang, "Reset"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !(idle && has_selected && !neutral) }, theme, .ResetCorrections)
+                    }
+                    v.row("sliders", ui.Box { gap: 14.0 }) { mut v =>
+                        let dis = !(idle && has_selected)
+                        v.col("bri_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("bri_l", "${t(s.lang, "Brightness")} · ${s.cur_brightness}", muted_st)
+                            accent_slider(mut v, "bri_s", t(s.lang, "Brightness"), s.cur_brightness.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: 150.0, disabled: dis }, pal, accent, s.dark) { val => .SetBrightness(val) }
+                        }
+                        v.col("con_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("con_l", "${t(s.lang, "Contrast")} · ${s.cur_contrast}", muted_st)
+                            accent_slider(mut v, "con_s", t(s.lang, "Contrast"), s.cur_contrast.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: 150.0, disabled: dis }, pal, accent, s.dark) { val => .SetContrast(val) }
+                        }
+                        v.col("sat_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("sat_l", "${t(s.lang, "Saturation")} · ${s.cur_saturation}", muted_st)
+                            accent_slider(mut v, "sat_s", t(s.lang, "Saturation"), s.cur_saturation.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: 150.0, disabled: dis || !s.cur_is_color }, pal, accent, s.dark) { val => .SetSaturation(val) }
+                        }
+                    }
+                }
+            }
+
+            // Right: OCR & Page List
+            v.col("right_panel", ui.Box { w: .Fixed { pt: 245.0 }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                accent_switch(mut v, "ocr_sw", t(s.lang, "OcrEnabled"), s.ocr_enabled, pal, accent, .ToggleOcr)
+                if s.ocr_enabled {
+                    let eng_idx: u64 = if s.cur_ocr_backend is .Paddle { 1u64 } else { 0u64 }
+                    let eng_labels: [str; 2] = ["Windows OCR", "PaddleOCR"]
+                    ui.kit.segments(mut v, "ocr_eng", eng_labels, eng_idx, 215.0, theme) { i => .PickOcrBackend(i) }
+                    if s.cur_ocr_backend is .Windows {
+                        let lang_idx: u64 = if s.cur_ocr_lang == "de-DE" { 0u64 } else { 1u64 }
+                        let lang_labels: [str; 2] = ["de-DE", "en-US"]
+                        ui.kit.segments(mut v, "ocr_lang", lang_labels, lang_idx, 215.0, theme) { i => .PickOcrLang(i) }
+                    } else if !s.paddle_installed {
+                        let consent_txt = if s.lang is .De {
+                            "Benötigt onnxruntime.dll (Microsoft GitHub, MIT) + PP-OCRv5 Modelle (NuGet RapidOcrNet 4.2.0, Apache-2.0), ~17 MB Download, SHA-256 geprüft, lokal unter %LOCALAPPDATA%\\ScanStudio\\paddleocr."
+                        } else {
+                            "Needs onnxruntime.dll (Microsoft GitHub, MIT) + PP-OCRv5 models (NuGet RapidOcrNet 4.2.0, Apache-2.0), ~17 MB download, SHA-256 verified, stored locally in %LOCALAPPDATA%\\ScanStudio\\paddleocr."
+                        }
+                        v.text("pad_info", consent_txt, muted_st)
+                        if !s.paddle_error.is_empty() {
+                            v.text("pad_err", s.paddle_error, muted_st)
+                        }
+                        let dl_lbl = if s.paddle_downloading {
+                            if s.lang is .De { "Lade PaddleOCR ..." } else { "Downloading PaddleOCR ..." }
+                        } else {
+                            if s.lang is .De { "PaddleOCR herunterladen" } else { "Download PaddleOCR" }
+                        }
+                        accent_button(mut v, "pad_dl", dl_lbl, accent, accent_fg, true, true, s.paddle_downloading || s.busy, .DownloadPaddle)
+                    }
+                    if s.cur_ocr_backend is .Windows || s.paddle_installed {
+                        v.row("ocr_act", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("ocr_st", s.cur_ocr_status, muted_st)
+                            v.space()
+                            if has_selected {
+                                ui.kit.button(mut v, "ocr_run", "OCR", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !idle }, theme, .RunOcrNow)
+                            }
+                        }
+                    }
+                }
+
+                ui.kit.divider_h(mut v, "ocr_div", theme)
+                let pages_hdr = if s.lang is .De { "PDF-Seiten · ${s.active_pages.len()}" } else { "PDF pages · ${s.active_pages.len()}" }
+                v.text("pages_hdr", pages_hdr, heading_st)
+
+                v.scroll("page_list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                    for i in 0..s.active_pages.len() {
+                        let pg = s.active_pages[i]
+                        let is_sel = if s.selected_page_id is .Some(sid) { sid == pg.id && !s.showing_preview } else { false }
+                        let row_bg = if is_sel { accent } else { pal.bg }
+                        let row_st = v.style(ui.Style { bg: .Some(row_bg), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0) })
+                        let row_lbl_st = v.style(ui.Style { color: .Some(if is_sel { accent_fg } else { pal.text }) })
+                        let row_det_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if is_sel { accent_fg } else { pal.muted }) })
+                        v.col_ix(i, ui.Box { style: row_st, gap: 2.0 }) { mut v =>
+                            v.on_click(.SelectPage(i))
+                            v.text("pl", pg.label, row_lbl_st)
+                            v.text("pd", pg.detail, row_det_st)
+                        }
+                    }
+                }
+
+                v.row("page_btns", ui.Box { gap: 4.0 }) { mut v =>
+                    ui.kit.button(mut v, "up_b", "↑", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !(idle && has_selected) }, theme, .MovePageUp)
+                    ui.kit.button(mut v, "dn_b", "↓", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !(idle && has_selected) }, theme, .MovePageDown)
+                    ui.kit.button(mut v, "del_b", t(s.lang, "Delete"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: !(idle && has_selected) }, theme, .DeletePage)
+                }
+
+                if !s.removed_pages.is_empty() {
+                    let rem_lbl = "${t(s.lang, "RemovedPages")} (${s.removed_pages.len()})"
+                    ui.kit.button(mut v, "rem_tog", rem_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true }, theme, .ToggleRemovedList)
+                    if s.show_removed {
+                        for i in 0..s.removed_pages.len() {
+                            let rp = s.removed_pages[i]
+                            ui.kit.button(mut v, "rest_${i}", "${t(s.lang, "RestorePage")} (${rp.id})", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: !idle }, theme, .RestorePage(rp.id.clone()))
+                        }
+                    }
+                }
+
+                ui.kit.button(mut v, "new_doc", t(s.lang, "NewDocument"), ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !(idle && (!s.active_pages.is_empty() || !s.removed_pages.is_empty())) }, theme, .NewDoc)
+            }
+        }
+
+        // Bottom PDF Save Bar
+        v.row("save_bar", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.col("save_info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("pdf_sum", t(s.lang, "PdfSummary"), heading_st)
+                v.text("pdf_hint", t(s.lang, if s.ocr_enabled { "PdfOcrHint" } else { "PdfOrderHint" }), muted_st)
+            }
+            accent_button(mut v, "save_pdf", t(s.lang, "SavePdf"), accent, accent_fg, false, false, !(idle && !s.active_pages.is_empty()), .SavePdf)
+        }
+    }
+}
+
+priv fn draw_diagnostics_tab(
+    s: UiState,
+    mut v: ui.View<UiMsg>,
+    theme: ui.tokens.Theme,
+    accent: ui.Color,
+    accent_fg: ui.Color,
+    heading_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    card_st: ui.StyleId,
+) {
+    let _ = theme
+    v.col("diag_tab", ui.Box { h: .Fill, gap: 12.0, style: card_st }) { mut v =>
+        v.text("diag_hdr", t(s.lang, "DeviceConnection"), heading_st)
+        let conn_desc = if s.connected { t(s.lang, "DeviceReachable") } else if s.has_device { s.conn_error } else { t(s.lang, "NoDevice") }
+        v.text("d_conn_l", t(s.lang, "Connection"), muted_st)
+        v.text("d_conn_v", conn_desc, ui.StyleId.none())
+        v.text("d_addr_l", t(s.lang, "DeviceAddress"), muted_st)
+        v.text("d_addr_v", s.device_addr, ui.StyleId.none())
+        v.text("d_prn_l", t(s.lang, "Printer"), muted_st)
+        v.text("d_prn_v", s.printer_status, ui.StyleId.none())
+        v.text("d_scn_l", t(s.lang, "Scanner"), muted_st)
+        v.text("d_scn_v", s.scanner_status, ui.StyleId.none())
+        v.text("d_ink_l", t(s.lang, "InkLevels"), muted_st)
+        v.text("d_ink_v", s.ink_status, ui.StyleId.none())
+        v.text("d_cal_l", t(s.lang, "Calibration"), muted_st)
+        v.text("d_cal_v", s.cal_status, ui.StyleId.none())
+        v.text("d_cap_l", t(s.lang, "Capabilities"), muted_st)
+        v.text("d_cap_v", s.caps_summary, ui.StyleId.none())
+        accent_button(mut v, "refresh_st", t(s.lang, "RefreshStatus"), accent, accent_fg, false, false, !(!s.busy && s.connected), .RefreshStatus)
+        v.text("diag_ro", t(s.lang, "ReadOnlyDiagnostics"), muted_st)
+    }
+}
+
+priv fn draw_mcp_tab(
+    s: UiState,
+    mut v: ui.View<UiMsg>,
+    theme: ui.tokens.Theme,
+    pal: ui.Theme,
+    accent: ui.Color,
+    accent_fg: ui.Color,
+    heading_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    card_st: ui.StyleId,
+) {
+    v.col("mcp_tab", ui.Box { h: .Fill, gap: 14.0, style: card_st }) { mut v =>
+        v.text("mcp_hdr", t(s.lang, "AutomationTab"), heading_st)
+        v.text("bg_hint", t(s.lang, "BackgroundHint"), muted_st)
+        ui.kit.divider_h(mut v, "mcp_div", theme)
+        accent_switch(mut v, "mcp_sw", t(s.lang, "McpEnabled"), s.mcp_settings.enabled, pal, accent, .ToggleMcp)
+        v.text("mcp_priv", t(s.lang, "McpPrivacy"), muted_st)
+        v.text("mcp_st", s.mcp_status, ui.StyleId.none())
+        let tr_labels: [str; 2] = ["Streamable HTTP", "stdio"]
+        ui.kit.segments(mut v, "mcp_tr", tr_labels, s.mcp_transport_idx, 280.0, theme) { i => .PickMcpTransport(i) }
+        accent_button(mut v, "mcp_copy", t(s.lang, "McpCopy"), accent, accent_fg, false, false, !s.mcp_settings.enabled, .CopyMcpConfig)
+    }
+}
+
+priv fn draw_device_picker_overlay(
+    s: UiState,
+    mut v: ui.View<UiMsg>,
+    theme: ui.tokens.Theme,
+    pal: ui.Theme,
+    accent: ui.Color,
+    accent_fg: ui.Color,
+    heading_st: ui.StyleId,
+    muted_st: ui.StyleId,
+) {
+    let backdrop = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55))
+        overlay: true
+    })
+    let modal = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(pal.border)
+        pad: ui.Insets.all(20.0)
+    })
+    v.col("picker_backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("picker_modal", ui.Box { w: .Fixed { pt: 480.0 }, gap: 12.0, style: modal }) { mut v =>
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePicker)
+            v.row("p_hdr", ui.Box { align: .Center }) { mut v =>
+                v.text("p_title", t(s.lang, "YourDevice"), heading_st)
+                v.space()
+                ui.kit.button(mut v, "p_close", t(s.lang, "Close"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ClosePicker)
+            }
+            v.text("p_stat", s.picker_status, muted_st)
+            v.col("p_list", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..s.discovered.len() {
+                    let dev = s.discovered[i]
+                    let is_sel = if s.picker_sel is .Some(si) { si == i } else { false }
+                    let row_st = v.style(ui.Style { bg: .Some(if is_sel { accent } else { pal.bg }), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
+                    let dn_st = v.style(ui.Style { color: .Some(if is_sel { accent_fg } else { pal.text }) })
+                    let da_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if is_sel { accent_fg } else { pal.muted }) })
+                    v.col_ix(i, ui.Box { style: row_st, gap: 2.0 }) { mut v =>
+                        v.on_click(.SelectDiscovered(i))
+                        v.text("dn", device_display_name(dev, s.lang), dn_st)
+                        v.text("da", dev.address, da_st)
+                    }
+                }
+            }
+            v.row("p_btns", ui.Box { gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "p_search", t(s.lang, "SearchAgain"), ui.kit.ButtonStyle { kind: .Secondary, disabled: s.picker_searching }, theme, .SearchDevices)
+                v.space()
+                accent_button(mut v, "p_use", t(s.lang, "UseDevice"), accent, accent_fg, false, false, s.picker_sel is .None, .UseDiscovered)
+            }
+            ui.kit.divider_h(mut v, "p_div", theme)
+            v.text("m_hdr", t(s.lang, "AdvancedAddress"), heading_st)
+            v.text("m_hint", t(s.lang, "ManualAddressHint"), muted_st)
+            v.row("m_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.field("m_addr", t(s.lang, "AdvancedAddress"), s.manual_addr, ui.FieldSpec {}, { move txt => .ManualAddrChanged(move txt) })
+                ui.kit.button(mut v, "m_apply", t(s.lang, "Apply"), ui.kit.ButtonStyle { kind: .Secondary }, theme, .ApplyManualAddr)
+            }
+        }
+    }
+}

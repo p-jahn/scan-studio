@@ -1,0 +1,462 @@
+namespace scan_studio
+
+@derive(std.Json, Eq, Show)
+pub struct ScannerCapabilities {
+    pub model: str
+    pub resolutions: Vec<u32>
+    pub color_modes: Vec<str>
+    pub max_width: u32
+    pub max_height: u32
+    pub version: str
+    pub uuid: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScanSettings {
+    pub dpi: u32 = 300u32
+    pub color_mode: str = "RGB24"
+    pub a4: bool = true
+    pub preview: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeviceStatus {
+    pub printer: str
+    pub scanner: str
+    pub ink: str
+    pub calibration: str
+}
+
+pub struct ScanError {
+    pub message: str
+}
+
+pub fn local_http_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+priv fn join_url(base: str, path: str) -> str {
+    if base.ends_with("/") {
+        if path.starts_with("/") {
+            "${base}${path[1..path.len()]}"
+        } else {
+            "${base}${path}"
+        }
+    } else {
+        if path.starts_with("/") {
+            "${base}${path}"
+        } else {
+            "${base}/${path}"
+        }
+    }
+}
+
+priv fn http_get_text(url: str, timeout_ms: u64) -> str needs { http.Client } fails { ScanError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+        .with_max_response_bytes(4u64 * 1024u64 * 1024u64)
+    let resp = try { http.Client.execute(req)? } catch {
+        _ => fail ScanError { message: "Device is not responding or request failed." }
+    }
+    ensure_http_ok(resp.status)?
+    let text = try { resp.text()? } catch {
+        _ => fail ScanError { message: "Invalid UTF-8 response from device." }
+    }
+    text
+}
+
+priv fn try_http_get_text(url: str, timeout_ms: u64) -> Option<str> needs { http.Client } {
+    let r = try http_get_text(url, timeout_ms)
+    match r {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn ensure_http_ok(status: u16) fails { ScanError } {
+    if status >= 200u16 && status < 300u16 { return }
+    if status == 503u16 || status == 409u16 {
+        fail ScanError { message: "The scanner is busy. Please stop other scan jobs and try again." }
+    }
+    if status == 401u16 || status == 403u16 {
+        fail ScanError { message: "The printer denied access to the scan interface." }
+    }
+    fail ScanError { message: "Printer response: HTTP ${status}." }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    match v {
+        .Some(n) => .Some(n.to_u32())
+        .None => .None
+    }
+}
+
+priv fn slice_str(b: [u8]) -> str {
+    try { std.text.from_utf8_slice(b)? } catch { _ => "" }
+}
+
+/// Parses eSCL `ScannerCapabilities` XML.
+pub fn parse_capabilities_xml(raw_xml: str) -> ScannerCapabilities fails { ScanError } {
+    let sc = xml.Scanner.new()
+    let raw_bytes = std.bytes.of_str(raw_xml)
+    sc.push(raw_bytes.view_of())
+    sc.finish()
+
+    let stack: Vec<str> = []
+    let in_platen = false
+    let in_discrete = false
+    let cur_x: Option<u32> = .None
+    let cur_y: Option<u32> = .None
+
+    let model: Option<str> = .None
+    let version: Option<str> = .None
+    let uuid: Option<str> = .None
+    let max_width: Option<u32> = .None
+    let max_height: Option<u32> = .None
+    let resolutions: Vec<u32> = []
+    let color_modes: Vec<str> = []
+    let supports_jpeg = false
+
+    let cur_text = std.bytes.Bytes.new()
+
+    loop {
+        let step = try { sc.next()? } catch {
+            _ => fail ScanError { message: "Invalid XML from scanner capabilities." }
+        }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let local = slice_str(token.local(buf))
+                        if local == "PlatenInputCaps" { in_platen = true }
+                        if in_platen && local == "DiscreteResolution" {
+                            in_discrete = true
+                            cur_x = .None
+                            cur_y = .None
+                        }
+                        stack.push(local)
+                        cur_text.clear()
+                    }
+                    .Text => {
+                        cur_text.push_bytes(token.content(buf))
+                    }
+                    .EndTag => {
+                        let local = slice_str(token.local(buf))
+                        let val_raw = try { cur_text.to_str()? } catch { std.Malformed { .. } => "" }
+                        let val = xml.decode(val_raw).trim()
+                        if local == "MakeAndModel" && model is .None && !val.is_empty() {
+                            model = .Some(val)
+                        } else if local == "Version" && version is .None && !val.is_empty() {
+                            version = .Some(val)
+                        } else if local == "UUID" && uuid is .None && !val.is_empty() {
+                            uuid = .Some(val)
+                        } else if in_platen {
+                            if local == "MaxWidth" && max_width is .None {
+                                if parse_u32_opt(val) is .Some(v) { max_width = .Some(v) }
+                            } else if local == "MaxHeight" && max_height is .None {
+                                if parse_u32_opt(val) is .Some(v) { max_height = .Some(v) }
+                            } else if in_discrete && local == "XResolution" {
+                                if parse_u32_opt(val) is .Some(v) { cur_x = .Some(v) }
+                            } else if in_discrete && local == "YResolution" {
+                                if parse_u32_opt(val) is .Some(v) { cur_y = .Some(v) }
+                            } else if local == "DiscreteResolution" {
+                                if cur_x is .Some(x) && cur_y is .Some(y) && x == y && !resolutions.contains(x) {
+                                    resolutions.push(x)
+                                }
+                                in_discrete = false
+                            } else if local == "ColorMode" {
+                                if (val == "RGB24" || val == "Grayscale8") && !color_modes.contains(val) {
+                                    color_modes.push(val)
+                                }
+                            } else if val == "image/jpeg" {
+                                supports_jpeg = true
+                            }
+                            if local == "PlatenInputCaps" { in_platen = false }
+                        }
+                        let _ = try stack.pop()
+                        cur_text.clear()
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+
+    let .Some(mw) = max_width else {
+        fail ScanError { message: "The scanner does not report a supported flatbed." }
+    }
+    let .Some(mh) = max_height else {
+        fail ScanError { message: "The scanner does not report a supported flatbed." }
+    }
+    if resolutions.is_empty() || color_modes.is_empty() || !supports_jpeg {
+        fail ScanError { message: "No supported JPEG scan configuration found." }
+    }
+    resolutions.sort()
+    // Keep RGB24 first (matching the UI's Color / Grayscale order) regardless of device XML order.
+    let ordered_modes: Vec<str> = []
+    if color_modes.contains("RGB24") { ordered_modes.push("RGB24") }
+    if color_modes.contains("Grayscale8") { ordered_modes.push("Grayscale8") }
+
+    ScannerCapabilities {
+        model: model ?? "Network scanner"
+        resolutions: resolutions
+        color_modes: ordered_modes
+        max_width: mw
+        max_height: mh
+        version: version ?? "2.0"
+        uuid: uuid
+    }
+}
+
+priv fn extract_xml_values(raw_xml: str, tag_local: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let sc = xml.Scanner.new()
+    let raw_bytes = std.bytes.of_str(raw_xml)
+    sc.push(raw_bytes.view_of())
+    sc.finish()
+    let cur = std.bytes.Bytes.new()
+    let active = false
+    loop {
+        let step = try { sc.next()? } catch { _ => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if slice_str(token.local(buf)) == tag_local {
+                            active = true
+                            cur.clear()
+                        }
+                    }
+                    .Text => {
+                        if active { cur.push_bytes(token.content(buf)) }
+                    }
+                    .EndTag => {
+                        if slice_str(token.local(buf)) == tag_local && active {
+                            let s = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+                            let dec = xml.decode(s).trim()
+                            if !dec.is_empty() && !out.contains(dec) { out.push(dec) }
+                            active = false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    out
+}
+
+priv fn parse_ink_xml(raw_xml: str, lang: Lang) -> str {
+    let sc = xml.Scanner.new()
+    let raw_bytes = std.bytes.of_str(raw_xml)
+    sc.push(raw_bytes.view_of())
+    sc.finish()
+    let in_info = false
+    let cur_tag = ""
+    let cur_text = std.bytes.Bytes.new()
+    let code = ""
+    let pct = ""
+    let items: Vec<str> = []
+    loop {
+        let step = try { sc.next()? } catch { _ => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let local = slice_str(token.local(buf))
+                        if local == "ConsumableInfo" {
+                            in_info = true
+                            code = ""
+                            pct = ""
+                        }
+                        cur_tag = local
+                        cur_text.clear()
+                    }
+                    .Text => {
+                        if in_info { cur_text.push_bytes(token.content(buf)) }
+                    }
+                    .EndTag => {
+                        let local = slice_str(token.local(buf))
+                        if in_info {
+                            let s = try { cur_text.to_str()? } catch { std.Malformed { .. } => "" }
+                            let dec = xml.decode(s).trim()
+                            if local == "ConsumableLabelCode" { code = dec.clone() }
+                            if local == "ConsumablePercentageLevelRemaining" { pct = dec.clone() }
+                            if local == "ConsumableInfo" {
+                                let label = if code == "K" { t(lang, "Black") } else { t(lang, "Color") }
+                                let p = if pct.is_empty() { "?" } else { pct }
+                                items.push("${label}: ${p} %")
+                                in_info = false
+                            }
+                        }
+                        cur_text.clear()
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    if items.is_empty() { t(lang, "Unavailable") } else { std.text.join(items, " · ") }
+}
+
+priv fn strip_xml_tags(raw: str) -> str {
+    let sc = xml.Scanner.new()
+    let raw_bytes = std.bytes.of_str(raw)
+    sc.push(raw_bytes.view_of())
+    sc.finish()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let step = try { sc.next()? } catch { _ => break }
+        match step {
+            .Token { token } => {
+                if token.kind is .Text {
+                    out.push_bytes(token.content(sc.buffer()))
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    xml.decode(s).trim()
+}
+
+pub fn get_capabilities(address: str, timeout_ms: u64) -> ScannerCapabilities needs { http.Client } fails { ScanError } {
+    let base = try { normalize_address(address)? } catch { AddressError { message } => fail ScanError { message: message } }
+    let body = http_get_text(join_url(base, "eSCL/ScannerCapabilities"), timeout_ms)?
+    parse_capabilities_xml(body)?
+}
+
+pub fn get_device_status(address: str, lang: Lang, timeout_ms: u64) -> DeviceStatus needs { http.Client } fails { ScanError } {
+    let base = try { normalize_address(address)? } catch { AddressError { message } => fail ScanError { message: message } }
+    let scanner_xml = http_get_text(join_url(base, "eSCL/ScannerStatus"), timeout_ms)?
+    let states = extract_xml_values(scanner_xml, "State")
+    let scanner_state = states.get_cloned(0u64) ?? t(lang, "Unknown")
+
+    let printer_state = if try_http_get_text(join_url(base, "DevMgmt/ProductStatusDyn.xml"), timeout_ms) is .Some(pxml) {
+        let cats = extract_xml_values(pxml, "StatusCategory")
+        if cats.is_empty() { t(lang, "Unavailable") } else { std.text.join(cats, ", ") }
+    } else {
+        t(lang, "Unavailable")
+    }
+
+    let ink = if try_http_get_text(join_url(base, "DevMgmt/ConsumableConfigDyn.xml"), timeout_ms) is .Some(ixml) {
+        parse_ink_xml(ixml, lang)
+    } else {
+        t(lang, "Unavailable")
+    }
+
+    let calibration = if try_http_get_text(join_url(base, "Calibration/State"), timeout_ms) is .Some(cxml) {
+        let txt = strip_xml_tags(cxml)
+        if txt.is_empty() { t(lang, "Unavailable") } else { txt }
+    } else {
+        t(lang, "Unavailable")
+    }
+
+    DeviceStatus { printer: printer_state, scanner: scanner_state, ink: ink, calibration: calibration }
+}
+
+pub fn build_scan_settings_xml(caps: ScannerCapabilities, settings: ScanSettings) -> str {
+    let w = if settings.a4 { std.num.min<u32>(2480u32, caps.max_width) } else { caps.max_width }
+    let h = if settings.a4 { std.num.min<u32>(3508u32, caps.max_height) } else { caps.max_height }
+    let intent = if settings.preview { "Preview" } else { "Document" }
+    "<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\"><pwg:Version>${caps.version}</pwg:Version><scan:Intent>${intent}</scan:Intent><pwg:ScanRegions><pwg:ScanRegion><pwg:Height>${h}</pwg:Height><pwg:Width>${w}</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>Platen</pwg:InputSource><scan:ColorMode>${settings.color_mode}</scan:ColorMode><scan:XResolution>${settings.dpi}</scan:XResolution><scan:YResolution>${settings.dpi}</scan:YResolution><scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt></scan:ScanSettings>"
+}
+
+priv fn resolve_job_url(base: str, location: str) -> str fails { ScanError } {
+    let loc = location.trim()
+    let full = if loc.starts_with("http://") || loc.starts_with("https://") {
+        loc
+    } else {
+        join_url(base, loc)
+    }
+    if !full.starts_with(base) {
+        fail ScanError { message: "The scanner provided an unexpected job address." }
+    }
+    let rel = full[base.len()..full.len()].clone()
+    if !rel.starts_with("eSCL/ScanJobs/") {
+        fail ScanError { message: "The scanner provided an unexpected job address." }
+    }
+    full
+}
+
+/// Runs a full eSCL scan job (POST /eSCL/ScanJobs -> GET NextDocument -> DELETE job) and returns JPEG bytes.
+pub fn scan_page_jpeg(
+    address: str,
+    caps: ScannerCapabilities,
+    settings: ScanSettings,
+    cancel: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { ScanError } {
+    if settings.preview && settings.dpi != 75u32 {
+        fail ScanError { message: "Preview scans are only available at 75 DPI." }
+    }
+    if !caps.resolutions.contains(settings.dpi) || !caps.color_modes.contains(settings.color_mode) {
+        fail ScanError { message: "This resolution or color mode is not supported by the scanner." }
+    }
+    let base = try { normalize_address(address)? } catch { AddressError { message } => fail ScanError { message: message } }
+    let body_xml = build_scan_settings_xml(caps, settings)
+    let jobs_url = join_url(base, "eSCL/ScanJobs")
+
+    let job_url = ""
+    let post_tries: u64 = 0u64
+    while job_url.is_empty() {
+        if std.sync.Shared.with_mutex(cancel, { f => f }) { fail ScanError { message: "Operation canceled." } }
+        let req = try {
+            http.ClientRequest.post(jobs_url)
+                .with_header("Content-Type", "text/xml; charset=utf-8")?
+                .with_text_body(body_xml)
+                .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 30_000u64, total_ms: 60_000u64, idle_ms: 30_000u64 })
+        } catch {
+            _ => fail ScanError { message: "Invalid HTTP header." }
+        }
+        let resp = try { http.Client.execute(req)? } catch {
+            _ => fail ScanError { message: "Failed to start scan job on device." }
+        }
+        if resp.status == 503u16 || resp.status == 409u16 {
+            post_tries += 1u64
+            if post_tries > 40u64 { ensure_http_ok(resp.status)? }
+            std.sys.Clock.sleep(std.time.millis(300i64))
+            continue
+        }
+        ensure_http_ok(resp.status)?
+        let .Some(loc) = resp.header("Location") else {
+            fail ScanError { message: "The scanner did not provide a job address." }
+        }
+        job_url = resolve_job_url(base, loc)?
+    }
+
+    defer {
+        let del = http.ClientRequest.delete(job_url)
+            .with_timeout(http.ClientTimeout { connect_ms: 4_000u64, headers_ms: 4_000u64, total_ms: 4_000u64, idle_ms: 4_000u64 })
+        let _ = try http.Client.execute(del)
+    }
+
+    let next_url = if job_url.ends_with("/") { "${job_url}NextDocument" } else { "${job_url}/NextDocument" }
+    let get_tries: u64 = 0u64
+    loop {
+        if std.sync.Shared.with_mutex(cancel, { f => f }) { fail ScanError { message: "Operation canceled." } }
+        let req = http.ClientRequest.get(next_url)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 300_000u64, total_ms: 360_000u64, idle_ms: 60_000u64 })
+            .with_max_response_bytes(100u64 * 1024u64 * 1024u64)
+        let resp = try { http.Client.execute(req)? } catch {
+            _ => fail ScanError { message: "Failed to download scanned image from device." }
+        }
+        if resp.status == 503u16 {
+            get_tries += 1u64
+            if get_tries > 120u64 { ensure_http_ok(resp.status)? }
+            std.sys.Clock.sleep(std.time.millis(300i64))
+            continue
+        }
+        ensure_http_ok(resp.status)?
+        if resp.body.len() < 3u64 || resp.body[0u64] != 0xffu8 || resp.body[1u64] != 0xd8u8 || resp.body[2u64] != 0xffu8 {
+            fail ScanError { message: "The scanner did not return a valid JPEG image." }
+        }
+        return resp.body
+    }
+}

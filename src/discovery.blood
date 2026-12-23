@@ -1,0 +1,37 @@
+namespace scan_studio
+
+/// Discovers eSCL scanners on the local network via mDNS and verifies capabilities over HTTP/HTTPS.
+/// Deduplicates by UUID (preferring HTTPS) and sorts by display name.
+pub fn discover_printers(timeout_ms: u32) -> Vec<PrinterDevice> needs { WinPlatform, http.Client } {
+    let urls = mdns_discover_urls(timeout_ms)
+    let found: Vec<PrinterDevice> = []
+    for url in urls {
+        let r = try get_capabilities(url, 2_000u64)
+        if r is .Ok(caps) {
+            let dev = PrinterDevice { name: caps.model, address: url.clone(), uuid: caps.uuid }
+            // Deduplicate by UUID (or address if UUID missing), preferring https://
+            let replaced = false
+            for i in 0..found.len() {
+                let same = if dev.uuid is .Some(u1) && found[i].uuid is .Some(u2) {
+                    u1 == u2
+                } else {
+                    found[i].address == dev.address
+                }
+                if same {
+                    if dev.address.starts_with("https://") && !found[i].address.starts_with("https://") {
+                        found[i] = dev.clone()
+                    }
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                found.push(dev)
+            }
+        }
+    }
+    found.sort_by({ a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    })
+    found
+}

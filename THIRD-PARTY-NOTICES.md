@@ -1,24 +1,26 @@
 # Third-party components
 
-Scan Studio's original code is licensed under [0BSD](LICENSE). Dependencies are restored from NuGet and retain their own licenses; 0BSD does not relicense them.
+Scan Studio's original code is licensed under [0BSD](LICENSE). Dependencies retain their own licenses; 0BSD does not relicense them.
 
-| Component | Version | License and upstream source |
+## Blood standard library and packages
+
+Scan Studio is built with [Blood](https://github.com/anomalyco/blood) and links Blood's standard library (`std`) and first-party packages (`ui`, `ui.app`, `http`, `image`, `xml`, and their transitive Blood packages, pinned in [package.lock](package.lock)).
+
+| Component | Source | License |
 | --- | --- | --- |
-| ModelContextProtocol / Core / AspNetCore | 2.4.0 | [Apache-2.0](https://github.com/modelcontextprotocol/csharp-sdk/blob/main/LICENSE) |
-| Microsoft.Extensions.AI.Abstractions | 10.11.0 | [MIT](https://www.nuget.org/packages/Microsoft.Extensions.AI.Abstractions/10.11.0) |
-| PDFsharp | 6.2.4 | [MIT](https://github.com/empira/PDFsharp/blob/9c3863a71b12067ff36e68a92c1a1f260114e2d1/LICENSE); includes BigGustave under the Unlicense |
-| Zeroconf | 3.7.16 | [MIT](https://github.com/novotnyllc/Zeroconf/blob/bd4bd55e044a9aa4b8656741214c989a5ee50ded/LICENSE.txt) |
-| RapidOcrNet | 4.2.0 | [Apache-2.0 and notices](https://github.com/BobLd/RapidOcrNet/tree/708cae2fcb88720e1d891a81b5ee3e8b2bcc139e); includes MIT-licensed PContour code |
-| Clipper2 | 2.0.0 | [BSL-1.0](https://www.nuget.org/packages/Clipper2/2.0.0) |
-| Microsoft.ML.OnnxRuntime / Managed | 1.29.0 | [MIT and native third-party terms](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.29.0), including MPL-2.0-covered components |
-| SkiaSharp and native assets | 3.119.1 | [MIT and native third-party terms](https://www.nuget.org/packages/SkiaSharp.NativeAssets.Win32/3.119.1) |
-| System.Numerics.Tensors | 9.0.0 | [MIT and third-party notices](https://www.nuget.org/packages/System.Numerics.Tensors/9.0.0) |
-| System.Reactive | 5.0.0 | [MIT](https://github.com/dotnet/reactive/blob/103c252a0ec94eac753f353131ad95cc0be1b390/LICENSE) |
+| Blood `std` and first-party packages (`ui`, `ui.app`, `http`, `image`, `xml`, `abi`, `schedule`, `tls`, `tls.io`, `ui.*`) | [anomalyco/blood](https://github.com/anomalyco/blood) (`b108fd6`) | [MIT](https://github.com/anomalyco/blood/blob/b108fd666fe770887ecaa5fb4b302fbcb70b038a/LICENSE) (see also Blood's [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood/blob/b108fd666fe770887ecaa5fb4b302fbcb70b038a/THIRD-PARTY-NOTICES.md) and [UNICODE-LICENSE.txt](https://github.com/anomalyco/blood/blob/b108fd666fe770887ecaa5fb4b302fbcb70b038a/UNICODE-LICENSE.txt)) |
 
-The bundled-for-local-use PP-OCRv5 detection, orientation, and Latin recognition models are attributed to Baidu and/or the applicable PaddleOCR rights holders under [Apache-2.0](https://github.com/RapidAI/RapidOCR/blob/14d12ff9cc7f7c8354871e49811bd9fbde4860b0/python/MODEL_LICENSES.md). The Latin dictionary matches [PaddleOCR v3.1.0](https://github.com/PaddlePaddle/PaddleOCR/blob/31dd1984000a3823eb2b71a399feda63b22bf0e0/ppocr/utils/dict/ppocrv5_latin_dict.txt), also Apache-2.0.
+## Optional on-demand PaddleOCR components (downloaded only on user request)
 
-.NET, WPF, and Windows SDK components have their own [Windows licensing terms](https://github.com/dotnet/core/blob/main/license-information-windows.md). PDF text uses installed Arial, subject to its [document-embedding permissions](https://learn.microsoft.com/en-us/typography/fonts/font-faq); raw Windows font files are not included.
+Scan Studio does not bundle ONNX Runtime or OCR models. If you choose to download PaddleOCR in the UI, Scan Studio downloads and SHA-256-verifies the following into `%LOCALAPPDATA%\ScanStudio\paddleocr\`:
 
-Development dependencies include [xUnit](https://github.com/xunit/xunit) and [PdfPig](https://github.com/UglyToad/PdfPig) (Apache-2.0), and [Microsoft.NET.Test.Sdk](https://www.nuget.org/packages/Microsoft.NET.Test.Sdk) (MIT).
+| Component | Source | License |
+| --- | --- | --- |
+| Microsoft ONNX Runtime (`onnxruntime.dll`, `1.20.1`, plus build-time header `native/onnxruntime_c_api.h`) | [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime/releases/tag/v1.20.1) | [MIT](https://github.com/microsoft/onnxruntime/blob/v1.20.1/LICENSE) |
+| PP-OCRv5 detection, orientation, and Latin recognition models & dictionary (`RapidOcrNet` `4.2.0`) | [NuGet RapidOcrNet 4.2.0](https://www.nuget.org/packages/RapidOcrNet/4.2.0) / [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) | [Apache-2.0](https://github.com/PaddlePaddle/PaddleOCR/blob/main/LICENSE) |
 
-Before distributing compiled applications, collect the applicable package/runtime licenses and notices, check source-availability and Microsoft redistribution requirements, and reassess licensing when upgrading dependencies. This overview is not a substitute for those terms.
+## Operating system components
+
+On Windows, Scan Studio dynamically links built-in Windows OS libraries (Win32, Direct3D 12, DirectWrite, WIC, Winsock2, WinRT COM OCR, and the Universal C Runtime / MSVC runtime), which are provided by Windows and subject to Microsoft's Windows licensing terms. No .NET runtime, NuGet packages, or third-party OCR models are bundled.
+
+Before distributing compiled binaries, collect the applicable license and notice texts from the pinned Blood revision and verify redistribution requirements for your target platform.

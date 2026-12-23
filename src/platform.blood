@@ -1,0 +1,103 @@
+namespace scan_studio
+
+pub shareable extern service WinPlatform {
+    fn is_dark_mode() -> i32 = "scan_win_is_dark_mode"
+    fn accent_rgb() -> u32 = "scan_win_accent_rgb"
+    fn is_german() -> i32 = "scan_win_is_german"
+    fn single_instance(name: [u8]) -> i32 = "scan_win_single_instance"
+    fn copy_clipboard(text: [u8]) -> i32 = "scan_win_copy_clipboard"
+    fn save_pdf_dialog(init_dir: [u8], default_name: [u8], title: [u8], mut out: [u8]) -> i64 = "scan_win_save_pdf_dialog"
+    fn mdns_discover(timeout_ms: u32, mut out: [u8]) -> i64 = "scan_win_mdns_discover"
+    fn ocr_rgba(rgba: [u8], width: u32, height: u32, lang: [u8], mut out: [u8]) -> i64 = "scan_win_ocr_rgba"
+    fn decode_jpeg_rgba(
+        jpeg: [u8],
+        max_edge: u32,
+        mut orig_w: u32,
+        mut orig_h: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_rgba: [u8],
+    ) -> i32 = "scan_win_decode_jpeg_rgba"
+    fn apply_icon() -> i32 = "scan_win_apply_icon"
+    fn monotonic_ms() -> u64 = "scan_win_monotonic_ms"
+    fn timestamp_pdf_name(mut out: [u8]) -> i64 = "scan_win_timestamp_pdf_name"
+    fn https_download(url: [u8], out_path: [u8], sha256_hex: [u8]) -> i32 = "scan_win_https_download"
+    fn paddle_ocr_rgba(paddle_dir: [u8], rgba: [u8], width: u32, height: u32, mut out: [u8]) -> i64 = "scan_win_paddle_ocr_rgba"
+    fn cursor_in_window(mut x: f32, mut y: f32, mut w: f32, mut h: f32) -> i32 = "scan_win_cursor_in_window"
+    fn get_window_rect(mut x: i32, mut y: i32, mut w: i32, mut h: i32, mut maximized: i32) -> i32 = "scan_win_get_window_rect"
+    fn restore_window_rect(x: i32, y: i32, w: i32, h: i32, maximized: i32) -> i32 = "scan_win_restore_window_rect"
+    fn tray_init(open_lbl: [u8], quit_lbl: [u8]) -> i32 = "scan_win_tray_init"
+    fn tray_poll() -> i32 = "scan_win_tray_poll"
+    fn tray_destroy() -> i32 = "scan_win_tray_destroy"
+    fn bring_to_front() -> i32 = "scan_win_bring_to_front"
+    fn exe_path(mut out: [u8]) -> i64 = "scan_win_exe_path"
+    fn confirm(title: [u8], msg: [u8]) -> i32 = "scan_win_confirm"
+}
+
+pub fn current_exe_path() -> str needs { WinPlatform } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { out.push(0u8) }
+    let n = WinPlatform.exe_path(mut out.items.slice_mut(0u64, 4096u64))
+    if n <= 0i64 { return "ScanStudio.exe" }
+    let slice = out.slice(0u64, n.to_u64())
+    try { std.text.from_utf8(slice)? } catch { _ => "ScanStudio.exe" }
+}
+
+pub fn confirm_dialog(title: str, msg: str) -> bool needs { WinPlatform } {
+    let tb = std.bytes.of_str(title)
+    let mb = std.bytes.of_str(msg)
+    WinPlatform.confirm(tb.view_of(), mb.view_of()) != 0i32
+}
+
+pub fn default_timestamp_pdf_name() -> str needs { WinPlatform } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0..64u64 { out.push(0u8) }
+    let n = WinPlatform.timestamp_pdf_name(mut out.items.slice_mut(0u64, 64u64))
+    if n <= 0i64 { return "Scan.pdf" }
+    let slice = out.slice(0u64, n.to_u64())
+    try { std.text.from_utf8(slice)? } catch { _ => "Scan.pdf" }
+}
+
+pub fn detect_dark_mode() -> bool needs { WinPlatform } {
+    WinPlatform.is_dark_mode() != 0i32
+}
+
+pub fn detect_german() -> bool needs { WinPlatform } {
+    WinPlatform.is_german() != 0i32
+}
+
+pub fn copy_to_clipboard(text: str) -> bool needs { WinPlatform } {
+    let raw = std.bytes.of_str(text)
+    WinPlatform.copy_clipboard(raw.view_of()) == 0i32
+}
+
+pub fn show_save_pdf_dialog(init_dir: str, default_name: str, title: str) -> Option<str> needs { WinPlatform } {
+    let dir_b = std.bytes.of_str(init_dir)
+    let name_b = std.bytes.of_str(default_name)
+    let title_b = std.bytes.of_str(title)
+    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { out.push(0u8) }
+    let n = WinPlatform.save_pdf_dialog(dir_b.view_of(), name_b.view_of(), title_b.view_of(), mut out.items.slice_mut(0u64, 4096u64))
+    if n <= 0i64 { return .None }
+    let len = n.to_u64()
+    let slice = out.slice(0u64, len)
+    let s = try { std.text.from_utf8(slice)? } catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+pub fn mdns_discover_urls(timeout_ms: u32) -> Vec<str> needs { WinPlatform } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(16384u64)
+    for _ in 0..16384u64 { out.push(0u8) }
+    let n = WinPlatform.mdns_discover(timeout_ms, mut out.items.slice_mut(0u64, 16384u64))
+    let urls: Vec<str> = []
+    if n <= 0i64 { return urls }
+    let slice = out.slice(0u64, n.to_u64())
+    let text = try { std.text.from_utf8(slice)? } catch { std.Malformed { .. } => return urls }
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !urls.contains(trimmed) {
+            urls.push(trimmed)
+        }
+    }
+    urls
+}
