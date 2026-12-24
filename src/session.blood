@@ -157,7 +157,7 @@ pub fn session_run_scan(
         s.busy = true
         s.busy_kind = "scan"
         s.progress_percent = .Some(2u32)
-        s.scan_started_ms = WinPlatform.monotonic_ms()
+        s.scan_started_ms = monotonic_ms()
         s.scan_expected_secs = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings.dpi, settings.color_mode, settings.a4, settings.preview)
         s.message = if settings.preview { t(s.lang, "ScanningPreview") } else { "Scanning page at ${settings.dpi} DPI ..." }
         std.sync.Shared.with_mutex(cancel, { mut f => f = false })
@@ -212,7 +212,7 @@ pub fn session_run_scan(
 pub fn session_run_ocr_page(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     page_id: str,
-) -> u64 needs { WinPlatform } fails { OcrError } {
+) -> u64 needs { WinPlatform, std.sys.Fs } fails { OcrError } {
     let snap: Option<(str, Vec<u8>, ImageAdjustments, OcrBackend, str)> = std.sync.Shared.with_mutex(shared, { s =>
         let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return .None }
         let p = s.doc.pages[idx]
@@ -246,14 +246,14 @@ pub fn session_export_pdf(
     path: str,
     include_ocr: bool,
     overwrite: bool,
-) -> (u64, u64) needs { WinPlatform, std.sys.Fs } fails { PdfExportError } {
+) -> (u64, u64) needs { WinPlatform, std.sys.Fs, std.sys.Clock } fails { PdfExportError } {
     let active_res: Result<Vec<str>, PdfExportError> = std.sync.Shared.with_mutex(shared, { mut s =>
         if s.busy { return .Err(PdfExportError { message: "busy: Finish or cancel the current operation first." }) }
         let ids = doc_active_ids(s.doc)
         if ids.is_empty() { return .Err(PdfExportError { message: "The document does not contain any pages yet." }) }
         s.busy = true
         s.busy_kind = "export"
-        s.scan_started_ms = WinPlatform.monotonic_ms()
+        s.scan_started_ms = monotonic_ms()
         s.scan_expected_secs = .None
         s.progress_percent = .Some(10u32)
         s.message = t(s.lang, "SavingPdf")

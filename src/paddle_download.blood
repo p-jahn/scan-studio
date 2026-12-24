@@ -110,48 +110,98 @@ pub fn zip_extract_entry(zip_bytes: [u8], target_name: str) -> Vec<u8> fails { P
     fail PaddleInstallError { message: "Entry not found in archive: ${target_name}" }
 }
 
+priv fn hex_upper_sha256(digest: [u8; 32]) -> str {
+    let hex_chars = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        let hi = (b / 16u8).to_u64()
+        let lo = (b % 16u8).to_u64()
+        out.push_byte(hex_chars.byte(hi))
+        out.push_byte(hex_chars.byte(lo))
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// Downloads an HTTPS resource via pure Blood `pkg/http` (following HTTPS-only redirects)
+/// and verifies its SHA-256 digest incrementally using `std.crypto.Sha256`.
+pub fn https_download_verified(url: str, expected_sha256: str) -> Vec<u8> needs { http.Client } fails { PaddleInstallError } {
+    let cur_url = url.clone()
+    let max_bytes: u64 = 256u64 * 1024u64 * 1024u64
+
+    for _ in 0..8u64 {
+        if !cur_url.starts_with("https://") {
+            fail PaddleInstallError { message: "Refusing non-HTTPS download URL." }
+        }
+        let req = http.ClientRequest.get(cur_url.clone())
+            .with_timeout(http.ClientTimeout { connect_ms: 15_000u64, headers_ms: 30_000u64, total_ms: 300_000u64, idle_ms: 60_000u64 })
+            .with_max_response_bytes(max_bytes)
+        let resp = try { http.Client.open(req)? } catch {
+            _ => fail PaddleInstallError { message: "HTTPS request failed for ${cur_url}." }
+        }
+        let (status, headers, body) = resp.into_parts()
+        if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+            let loc = headers.get("location")
+            http.Client.close_body_quiet(move body)
+            let .Some(next_url) = loc else {
+                fail PaddleInstallError { message: "Redirect missing Location header." }
+            }
+            cur_url = next_url
+            continue
+        }
+        if status < 200u16 || status >= 300u16 {
+            http.Client.close_body_quiet(move body)
+            fail PaddleInstallError { message: "HTTPS download failed with HTTP ${status}." }
+        }
+
+        let hasher = std.crypto.Sha256.new()
+        let data: Vec<u8> = []
+        let total: u64 = 0u64
+        loop {
+            let chunk = try { http.Client.read_body(mut body, 65_536u64)? } catch {
+                _ => {
+                    http.Client.close_body_quiet(move body)
+                    fail PaddleInstallError { message: "Failed while reading download stream." }
+                }
+            }
+            if !chunk.data.is_empty() {
+                total += chunk.data.len()
+                if total > max_bytes {
+                    http.Client.close_body_quiet(move body)
+                    fail PaddleInstallError { message: "Download exceeded 256 MiB limit." }
+                }
+                hasher.update(chunk.data.view_of())
+                for b in chunk.data.view_of() { data.push(b) }
+            }
+            if chunk.done { break }
+        }
+        http.Client.close_body_quiet(move body)
+
+        let digest = hasher.finish()
+        let got_hex = hex_upper_sha256(digest)
+        if !eq_ignore_ascii_case(got_hex, expected_sha256) {
+            fail PaddleInstallError { message: "SHA-256 verification failed." }
+        }
+        return data
+    }
+    fail PaddleInstallError { message: "Too many HTTPS redirects." }
+}
+
 /// Downloads ONNX Runtime (Microsoft GitHub) and PP-OCRv5 models (RapidOcrNet NuGet),
 /// verifies pinned SHA-256 hashes, and extracts them into `<profile_dir>/paddleocr/`.
-pub fn install_paddle_ocr(profile_dir: str) needs { WinPlatform, std.sys.Fs } fails { PaddleInstallError } {
+pub fn install_paddle_ocr(profile_dir: str) needs { http.Client, std.sys.Fs } fails { PaddleInstallError } {
     let dir = paddle_install_dir(profile_dir)
     try { std.sys.Fs.make_dir_all(dir)? } catch {
         _ => fail PaddleInstallError { message: "Could not create directory ${dir}." }
     }
 
-    let ort_zip = std.path.join(dir, "_ort.zip")
-    let rapid_zip = std.path.join(dir, "_rapid.nupkg")
-    defer {
-        let _ = try std.sys.Fs.remove(ort_zip)
-        let _ = try std.sys.Fs.remove(rapid_zip)
-    }
-
-    let rc1 = WinPlatform.https_download(
-        std.bytes.of_str(ORT_DOWNLOAD_URL).view_of(),
-        std.bytes.of_str(ort_zip).view_of(),
-        std.bytes.of_str(ORT_DOWNLOAD_SHA256).view_of(),
-    )
-    if rc1 == -4i32 { fail PaddleInstallError { message: "SHA-256 verification failed for Microsoft ONNX Runtime." } }
-    if rc1 != 0i32 { fail PaddleInstallError { message: "Failed to download Microsoft ONNX Runtime (code ${rc1})." } }
-
-    let rc2 = WinPlatform.https_download(
-        std.bytes.of_str(PADDLE_MODELS_URL).view_of(),
-        std.bytes.of_str(rapid_zip).view_of(),
-        std.bytes.of_str(PADDLE_MODELS_SHA256).view_of(),
-    )
-    if rc2 == -4i32 { fail PaddleInstallError { message: "SHA-256 verification failed for PP-OCRv5 models." } }
-    if rc2 != 0i32 { fail PaddleInstallError { message: "Failed to download PP-OCRv5 models (code ${rc2})." } }
-
-    let ort_bytes = try { std.sys.Fs.read(ort_zip)? } catch {
-        _ => fail PaddleInstallError { message: "Failed to read downloaded ONNX Runtime archive." }
-    }
+    let ort_bytes = https_download_verified(ORT_DOWNLOAD_URL, ORT_DOWNLOAD_SHA256)?
     let dll_bytes = zip_extract_entry(ort_bytes.view_of(), "onnxruntime-win-x64-1.20.1/lib/onnxruntime.dll")?
     try { std.sys.Fs.write(std.path.join(dir, "onnxruntime.dll"), dll_bytes)? } catch {
         _ => fail PaddleInstallError { message: "Failed to write onnxruntime.dll." }
     }
 
-    let rapid_bytes = try { std.sys.Fs.read(rapid_zip)? } catch {
-        _ => fail PaddleInstallError { message: "Failed to read downloaded PP-OCRv5 archive." }
-    }
+    let rapid_bytes = https_download_verified(PADDLE_MODELS_URL, PADDLE_MODELS_SHA256)?
     let model_names: [str; 4] = [
         "ch_PP-OCRv5_mobile_det.onnx",
         "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
@@ -164,7 +214,4 @@ pub fn install_paddle_ocr(profile_dir: str) needs { WinPlatform, std.sys.Fs } fa
             _ => fail PaddleInstallError { message: "Failed to write ${name}." }
         }
     }
-
-    let _ = try std.sys.Fs.remove(ort_zip)
-    let _ = try std.sys.Fs.remove(rapid_zip)
 }

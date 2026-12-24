@@ -6,13 +6,8 @@
 #include <stdio.h>
 
 #ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 #include <commdlg.h>
-#include <wincodec.h>
-#include <winhttp.h>
-#include <bcrypt.h>
 #include <shellapi.h>
 
 // Minimal WinRT C declarations (from combase.dll / runtimeobject.lib) — avoids requiring winrt/ in INCLUDE.
@@ -101,38 +96,6 @@ int32_t scan_win_single_instance(const uint8_t *name_utf8, size_t name_len) {
     return 1;
 }
 
-// ── Clipboard ───────────────────────────────────────────────────────────────
-
-int32_t scan_win_copy_clipboard(const uint8_t *utf8, size_t len) {
-    if (!utf8 && len > 0) return -1;
-    int wlen = len == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)len, NULL, 0);
-    if (len > 0 && wlen <= 0) return -1;
-    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (size_t)(wlen + 1) * sizeof(wchar_t));
-    if (!hmem) return -1;
-    wchar_t *dst = (wchar_t *)GlobalLock(hmem);
-    if (!dst) {
-        GlobalFree(hmem);
-        return -1;
-    }
-    if (wlen > 0) {
-        MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)len, dst, wlen);
-    }
-    dst[wlen] = L'\0';
-    GlobalUnlock(hmem);
-    if (!OpenClipboard(NULL)) {
-        GlobalFree(hmem);
-        return -1;
-    }
-    EmptyClipboard();
-    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
-        CloseClipboard();
-        GlobalFree(hmem);
-        return -1;
-    }
-    CloseClipboard();
-    return 0;
-}
-
 // ── Save PDF Dialog ─────────────────────────────────────────────────────────
 
 int64_t scan_win_save_pdf_dialog(
@@ -184,229 +147,6 @@ int64_t scan_win_save_pdf_dialog(
     if (!out_buf || slen > out_cap) return -1;
     WideCharToMultiByte(CP_UTF8, 0, wfile, -1, (char *)out_buf, (int)out_cap, NULL, NULL);
     return (int64_t)slen;
-}
-
-// ── mDNS Discovery (_uscan._tcp.local. and _uscans._tcp.local.) ─────────────
-
-typedef struct {
-    char target[256];
-    uint16_t port;
-    int is_https;
-} MdnsSrv;
-
-typedef struct {
-    char host[256];
-    char ip[32];
-} MdnsHost;
-
-static int dns_read_name(const uint8_t *pkt, size_t pkt_len, size_t offset, char *out, size_t out_cap, size_t *next_offset) {
-    size_t pos = offset;
-    size_t out_pos = 0;
-    int jumped = 0;
-    int jumps = 0;
-    while (pos < pkt_len) {
-        uint8_t len = pkt[pos];
-        if (len == 0) {
-            if (!jumped && next_offset) *next_offset = pos + 1;
-            if (out_pos < out_cap) out[out_pos] = '\0';
-            return 0;
-        }
-        if ((len & 0xC0) == 0xC0) {
-            if (pos + 1 >= pkt_len) return -1;
-            uint16_t ptr = (uint16_t)(((len & 0x3F) << 8) | pkt[pos + 1]);
-            if (ptr >= pkt_len) return -1;
-            if (!jumped && next_offset) *next_offset = pos + 2;
-            jumped = 1;
-            pos = ptr;
-            if (++jumps > 32) return -1;
-            continue;
-        }
-        pos++;
-        if (pos + len > pkt_len) return -1;
-        if (out_pos + len + 2 >= out_cap) return -1;
-        if (out_pos > 0) out[out_pos++] = '.';
-        memcpy(out + out_pos, pkt + pos, len);
-        out_pos += len;
-        pos += len;
-    }
-    return -1;
-}
-
-static size_t dns_build_ptr_query(uint8_t *buf, const char *service) {
-    memset(buf, 0, 12);
-    buf[5] = 1; // QDCOUNT = 1
-    size_t pos = 12;
-    const char *p = service;
-    while (*p) {
-        const char *dot = strchr(p, '.');
-        size_t llen = dot ? (size_t)(dot - p) : strlen(p);
-        if (llen == 0) break;
-        buf[pos++] = (uint8_t)llen;
-        memcpy(buf + pos, p, llen);
-        pos += llen;
-        if (!dot) break;
-        p = dot + 1;
-    }
-    buf[pos++] = 0;
-    buf[pos++] = 0; buf[pos++] = 12; // QTYPE = PTR
-    buf[pos++] = 0; buf[pos++] = 1;  // QCLASS = IN
-    return pos;
-}
-
-static int str_ends_ci(const char *s, const char *suffix) {
-    size_t sl = strlen(s), sufl = strlen(suffix);
-    if (sl < sufl) return 0;
-    return _stricmp(s + sl - sufl, suffix) == 0;
-}
-
-int64_t scan_win_mdns_discover(uint32_t timeout_ms, uint8_t *out_buf, size_t out_cap) {
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
-
-    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock == INVALID_SOCKET) {
-        WSACleanup();
-        return -1;
-    }
-
-    int reuse = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
-
-    struct sockaddr_in bind_addr;
-    memset(&bind_addr, 0, sizeof(bind_addr));
-    bind_addr.sin_family = AF_INET;
-    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind_addr.sin_port = htons(0);
-    bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr));
-
-    struct sockaddr_in mcast;
-    memset(&mcast, 0, sizeof(mcast));
-    mcast.sin_family = AF_INET;
-    inet_pton(AF_INET, "224.0.0.251", &mcast.sin_addr);
-    mcast.sin_port = htons(5353);
-
-    uint8_t q1[128], q2[128];
-    size_t q1_len = dns_build_ptr_query(q1, "_uscan._tcp.local");
-    size_t q2_len = dns_build_ptr_query(q2, "_uscans._tcp.local");
-
-    sendto(sock, (const char *)q1, (int)q1_len, 0, (struct sockaddr *)&mcast, sizeof(mcast));
-    sendto(sock, (const char *)q2, (int)q2_len, 0, (struct sockaddr *)&mcast, sizeof(mcast));
-
-    MdnsSrv srvs[64];
-    int srv_count = 0;
-    MdnsHost hosts[64];
-    int host_count = 0;
-
-    ULONGLONG start = GetTickCount64();
-    int resent = 0;
-    uint8_t pkt[4096];
-
-    while (1) {
-        ULONGLONG elapsed = GetTickCount64() - start;
-        if (elapsed >= timeout_ms) break;
-        if (!resent && elapsed >= 600) {
-            sendto(sock, (const char *)q1, (int)q1_len, 0, (struct sockaddr *)&mcast, sizeof(mcast));
-            sendto(sock, (const char *)q2, (int)q2_len, 0, (struct sockaddr *)&mcast, sizeof(mcast));
-            resent = 1;
-        }
-        DWORD rem = (DWORD)(timeout_ms - elapsed);
-        if (rem > 200) rem = 200;
-
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sock, &rfds);
-        struct timeval tv;
-        tv.tv_sec = (long)(rem / 1000);
-        tv.tv_usec = (long)((rem % 1000) * 1000);
-        int sel = select(0, &rfds, NULL, NULL, &tv);
-        if (sel <= 0) continue;
-
-        int rlen = recv(sock, (char *)pkt, sizeof(pkt), 0);
-        if (rlen < 12) continue;
-        size_t plen = (size_t)rlen;
-
-        uint16_t qd = (uint16_t)((pkt[4] << 8) | pkt[5]);
-        uint16_t an = (uint16_t)((pkt[6] << 8) | pkt[7]);
-        uint16_t ns = (uint16_t)((pkt[8] << 8) | pkt[9]);
-        uint16_t ar = (uint16_t)((pkt[10] << 8) | pkt[11]);
-
-        size_t pos = 12;
-        char tmp_name[256];
-        for (uint16_t i = 0; i < qd; i++) {
-            if (dns_read_name(pkt, plen, pos, tmp_name, sizeof(tmp_name), &pos) != 0) { pos = plen; break; }
-            pos += 4;
-        }
-        uint32_t total_rr = (uint32_t)an + ns + ar;
-        for (uint32_t i = 0; i < total_rr && pos < plen; i++) {
-            char rr_name[256];
-            if (dns_read_name(pkt, plen, pos, rr_name, sizeof(rr_name), &pos) != 0) break;
-            if (pos + 10 > plen) break;
-            uint16_t rtype = (uint16_t)((pkt[pos] << 8) | pkt[pos + 1]);
-            uint16_t rdlen = (uint16_t)((pkt[pos + 8] << 8) | pkt[pos + 9]);
-            pos += 10;
-            if (pos + rdlen > plen) break;
-
-            if (rtype == 33 && rdlen >= 6) { // SRV
-                int is_uscan = str_ends_ci(rr_name, "_uscan._tcp.local");
-                int is_uscans = str_ends_ci(rr_name, "_uscans._tcp.local");
-                if ((is_uscan || is_uscans) && srv_count < 64) {
-                    uint16_t port = (uint16_t)((pkt[pos + 4] << 8) | pkt[pos + 5]);
-                    char target[256];
-                    if (dns_read_name(pkt, plen, pos + 6, target, sizeof(target), NULL) == 0) {
-                        int dup = 0;
-                        for (int k = 0; k < srv_count; k++) {
-                            if (_stricmp(srvs[k].target, target) == 0 && srvs[k].port == port && srvs[k].is_https == is_uscans) {
-                                dup = 1; break;
-                            }
-                        }
-                        if (!dup) {
-                            strncpy(srvs[srv_count].target, target, sizeof(srvs[srv_count].target) - 1);
-                            srvs[srv_count].target[sizeof(srvs[srv_count].target) - 1] = '\0';
-                            srvs[srv_count].port = port;
-                            srvs[srv_count].is_https = is_uscans ? 1 : 0;
-                            srv_count++;
-                        }
-                    }
-                }
-            } else if (rtype == 1 && rdlen == 4 && host_count < 64) { // A
-                char ip[32];
-                snprintf(ip, sizeof(ip), "%u.%u.%u.%u", pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]);
-                int dup = 0;
-                for (int k = 0; k < host_count; k++) {
-                    if (_stricmp(hosts[k].host, rr_name) == 0 && strcmp(hosts[k].ip, ip) == 0) {
-                        dup = 1; break;
-                    }
-                }
-                if (!dup) {
-                    strncpy(hosts[host_count].host, rr_name, sizeof(hosts[host_count].host) - 1);
-                    hosts[host_count].host[sizeof(hosts[host_count].host) - 1] = '\0';
-                    strncpy(hosts[host_count].ip, ip, sizeof(hosts[host_count].ip) - 1);
-                    hosts[host_count].ip[sizeof(hosts[host_count].ip) - 1] = '\0';
-                    host_count++;
-                }
-            }
-            pos += rdlen;
-        }
-    }
-
-    closesocket(sock);
-    WSACleanup();
-
-    size_t out_pos = 0;
-    for (int i = 0; i < srv_count; i++) {
-        for (int j = 0; j < host_count; j++) {
-            if (_stricmp(srvs[i].target, hosts[j].host) == 0) {
-                char line[128];
-                int n = snprintf(line, sizeof(line), "%s://%s:%u/\n",
-                    srvs[i].is_https ? "https" : "http", hosts[j].ip, (unsigned)srvs[i].port);
-                if (n > 0 && out_pos + (size_t)n <= out_cap) {
-                    memcpy(out_buf + out_pos, line, (size_t)n);
-                    out_pos += (size_t)n;
-                }
-            }
-        }
-    }
-    return (int64_t)out_pos;
 }
 
 // ── Windows OCR via WinRT COM ───────────────────────────────────────────────
@@ -698,83 +438,6 @@ cleanup:
     return ret;
 }
 
-// ── Win32 WIC JPEG Decoder (handles HP DNL height=0 JPEGs) ──────────────────
-
-int32_t scan_win_decode_jpeg_rgba(
-    const uint8_t *jpeg, size_t jpeg_len,
-    uint32_t max_edge,
-    uint32_t *out_orig_w, uint32_t *out_orig_h,
-    uint32_t *out_w, uint32_t *out_h,
-    uint8_t *out_rgba, size_t out_cap
-) {
-    if (!jpeg || jpeg_len < 4 || !out_orig_w || !out_orig_h || !out_w || !out_h) return -1;
-
-    HRESULT init_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    int did_init = (init_hr == S_OK || init_hr == S_FALSE);
-
-    IWICImagingFactory *factory = NULL;
-    IWICStream *stream = NULL;
-    IWICBitmapDecoder *decoder = NULL;
-    IWICBitmapFrameDecode *frame = NULL;
-    IWICBitmapScaler *scaler = NULL;
-    IWICFormatConverter *conv = NULL;
-    int32_t ret = -1;
-
-    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory))) goto done;
-    if (FAILED(factory->lpVtbl->CreateStream(factory, &stream))) goto done;
-    if (FAILED(stream->lpVtbl->InitializeFromMemory(stream, (BYTE *)jpeg, (DWORD)jpeg_len))) goto done;
-    if (FAILED(factory->lpVtbl->CreateDecoderFromStream(factory, (IStream *)stream, NULL, WICDecodeMetadataCacheOnLoad, &decoder))) goto done;
-    if (FAILED(decoder->lpVtbl->GetFrame(decoder, 0, &frame))) goto done;
-
-    UINT ow = 0, oh = 0;
-    if (FAILED(frame->lpVtbl->GetSize(frame, &ow, &oh)) || ow == 0 || oh == 0) goto done;
-    *out_orig_w = (uint32_t)ow;
-    *out_orig_h = (uint32_t)oh;
-
-    UINT tw = ow, th = oh;
-    if (max_edge > 0) {
-        UINT longest = ow >= oh ? ow : oh;
-        if (longest > max_edge) {
-            double sc = (double)max_edge / (double)longest;
-            tw = (UINT)(ow * sc);
-            th = (UINT)(oh * sc);
-            if (tw < 1) tw = 1;
-            if (th < 1) th = 1;
-        }
-    }
-    *out_w = (uint32_t)tw;
-    *out_h = (uint32_t)th;
-
-    size_t needed = (size_t)tw * (size_t)th * 4;
-    if (!out_rgba || out_cap < needed) {
-        ret = 1; // caller should allocate `needed` bytes
-        goto done;
-    }
-
-    IWICBitmapSource *src = (IWICBitmapSource *)frame;
-    if (tw != ow || th != oh) {
-        if (FAILED(factory->lpVtbl->CreateBitmapScaler(factory, &scaler))) goto done;
-        if (FAILED(scaler->lpVtbl->Initialize(scaler, src, tw, th, WICBitmapInterpolationModeFant))) goto done;
-        src = (IWICBitmapSource *)scaler;
-    }
-
-    if (FAILED(factory->lpVtbl->CreateFormatConverter(factory, &conv))) goto done;
-    if (FAILED(conv->lpVtbl->Initialize(conv, src, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
-
-    if (FAILED(conv->lpVtbl->CopyPixels(conv, NULL, tw * 4, (UINT)needed, out_rgba))) goto done;
-    ret = 0;
-
-done:
-    if (conv) conv->lpVtbl->Release(conv);
-    if (scaler) scaler->lpVtbl->Release(scaler);
-    if (frame) frame->lpVtbl->Release(frame);
-    if (decoder) decoder->lpVtbl->Release(decoder);
-    if (stream) stream->lpVtbl->Release(stream);
-    if (factory) factory->lpVtbl->Release(factory);
-    if (did_init) CoUninitialize();
-    return ret;
-}
-
 // ── Window Icon (WM_SETICON workaround for Blood #220) ──────────────────────
 
 typedef struct {
@@ -826,142 +489,7 @@ int32_t scan_win_apply_icon(void) {
     return ctx.applied;
 }
 
-// ── Monotonic Milliseconds & Local Timestamp Filename ────────────────────────
-
-uint64_t scan_win_monotonic_ms(void) {
-    return (uint64_t)GetTickCount64();
-}
-
-int64_t scan_win_timestamp_pdf_name(uint8_t *out_buf, size_t out_cap) {
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    char name[64];
-    int n = snprintf(name, sizeof(name), "Scan-%04u-%02u-%02u-%02u%02u%02u.pdf",
-        (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
-        (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
-    if (n <= 0 || !out_buf || (size_t)n > out_cap) return -1;
-    memcpy(out_buf, name, (size_t)n);
-    return (int64_t)n;
-}
-
-// ── HTTPS Download with Incremental SHA-256 Verification (WinHTTP + BCrypt) ─
-
-int32_t scan_win_https_download(
-    const uint8_t *url_utf8, size_t url_len,
-    const uint8_t *out_path_utf8, size_t out_path_len,
-    const uint8_t *expected_sha256, size_t sha_len
-) {
-    if (!url_utf8 || url_len == 0 || !out_path_utf8 || out_path_len == 0 || !expected_sha256 || sha_len != 64) {
-        return -1;
-    }
-
-    wchar_t wurl[2048];
-    wchar_t wout[MAX_PATH * 2];
-    wchar_t wtmp[MAX_PATH * 2 + 8];
-    int ul = MultiByteToWideChar(CP_UTF8, 0, (const char *)url_utf8, (int)url_len, wurl, 2047);
-    int ol = MultiByteToWideChar(CP_UTF8, 0, (const char *)out_path_utf8, (int)out_path_len, wout, MAX_PATH * 2 - 1);
-    if (ul <= 0 || ol <= 0) return -1;
-    wurl[ul] = L'\0';
-    wout[ol] = L'\0';
-    _snwprintf(wtmp, MAX_PATH * 2 + 7, L"%s.tmp", wout);
-
-    URL_COMPONENTSW uc;
-    memset(&uc, 0, sizeof(uc));
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256];
-    wchar_t path[1536];
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 1536;
-    if (!WinHttpCrackUrl(wurl, 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) return -2;
-
-    HINTERNET hSession = NULL, hConnect = NULL, hRequest = NULL;
-    BCRYPT_ALG_HANDLE hAlg = NULL;
-    BCRYPT_HASH_HANDLE hHash = NULL;
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    int32_t ret = -1;
-
-    hSession = WinHttpOpen(L"ScanStudio/0.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) goto done;
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-    WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 60000);
-
-    hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
-    if (!hConnect) goto done;
-    hRequest = WinHttpOpenRequest(hConnect, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!hRequest) goto done;
-    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) goto done;
-    if (!WinHttpReceiveResponse(hRequest, NULL)) goto done;
-
-    DWORD status = 0;
-    DWORD status_sz = sizeof(status);
-    if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX) || status < 200 || status >= 300) {
-        ret = -3;
-        goto done;
-    }
-
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) goto done;
-    if (BCryptCreateHash(hAlg, &hHash, NULL, 0, NULL, 0, 0) != 0) goto done;
-
-    hFile = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) goto done;
-
-    uint8_t buf[65536];
-    uint64_t total_downloaded = 0;
-    const uint64_t max_download_bytes = 256ULL * 1024ULL * 1024ULL;
-    for (;;) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hRequest, &avail)) goto done;
-        if (avail == 0) break;
-        while (avail > 0) {
-            DWORD chunk = avail > sizeof(buf) ? (DWORD)sizeof(buf) : avail;
-            DWORD got = 0;
-            if (!WinHttpReadData(hRequest, buf, chunk, &got)) goto done;
-            if (got == 0) break;
-            total_downloaded += (uint64_t)got;
-            if (total_downloaded > max_download_bytes) { ret = -5; goto done; }
-            if (BCryptHashData(hHash, buf, got, 0) != 0) goto done;
-            DWORD written = 0;
-            if (!WriteFile(hFile, buf, got, &written, NULL) || written != got) goto done;
-            avail -= got;
-        }
-    }
-
-    uint8_t digest[32];
-    if (BCryptFinishHash(hHash, digest, sizeof(digest), 0) != 0) goto done;
-    char hex[65];
-    for (int i = 0; i < 32; i++) {
-        snprintf(hex + i * 2, 3, "%02X", digest[i]);
-    }
-    hex[64] = '\0';
-
-    char exp[65];
-    memcpy(exp, expected_sha256, 64);
-    exp[64] = '\0';
-    if (_stricmp(hex, exp) != 0) {
-        ret = -4; // SHA-256 mismatch
-        goto done;
-    }
-
-    CloseHandle(hFile);
-    hFile = INVALID_HANDLE_VALUE;
-    if (!MoveFileExW(wtmp, wout, MOVEFILE_REPLACE_EXISTING)) goto done;
-    ret = 0;
-
-done:
-    if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
-    if (ret != 0) DeleteFileW(wtmp);
-    if (hHash) BCryptDestroyHash(hHash);
-    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
-    if (hRequest) WinHttpCloseHandle(hRequest);
-    if (hConnect) WinHttpCloseHandle(hConnect);
-    if (hSession) WinHttpCloseHandle(hSession);
-    return ret;
-}
-
-// ── Cursor Position in Logical Window Points (for OCR box hover preview) ───
+// ── Window Geometry Get / Restore (for window.json persistence) ────────────
 
 static HWND g_tray_hwnd = NULL;
 static HWND g_main_hwnd = NULL;
@@ -986,31 +514,6 @@ static BOOL CALLBACK find_main_win_cb(HWND hwnd, LPARAM lp) {
     }
     return TRUE;
 }
-
-int32_t scan_win_cursor_in_window(float *out_x, float *out_y, float *out_w, float *out_h) {
-    if (!out_x || !out_y || !out_w || !out_h) return 0;
-    FindWinCtx ctx = { GetCurrentProcessId(), NULL };
-    EnumWindows(find_main_win_cb, (LPARAM)&ctx);
-    if (!ctx.hwnd) return 0;
-
-    POINT pt;
-    if (!GetCursorPos(&pt)) return 0;
-    HWND under = WindowFromPoint(pt);
-    if (under != ctx.hwnd && GetAncestor(under, GA_ROOT) != ctx.hwnd) return 0;
-    if (!ScreenToClient(ctx.hwnd, &pt)) return 0;
-
-    RECT rc;
-    if (!GetClientRect(ctx.hwnd, &rc)) return 0;
-    UINT dpi = GetDpiForWindow(ctx.hwnd);
-    float scale = dpi > 0 ? ((float)dpi / 96.0f) : 1.0f;
-    *out_x = (float)pt.x / scale;
-    *out_y = (float)pt.y / scale;
-    *out_w = (float)(rc.right - rc.left) / scale;
-    *out_h = (float)(rc.bottom - rc.top) / scale;
-    return 1;
-}
-
-// ── Window Geometry Get / Restore (for window.json persistence) ────────────
 
 int32_t scan_win_get_window_rect(int32_t *out_x, int32_t *out_y, int32_t *out_w, int32_t *out_h, int32_t *out_max) {
     if (!out_x || !out_y || !out_w || !out_h || !out_max) return 0;
@@ -1312,26 +815,13 @@ int32_t scan_win_is_dark_mode(void) { return 1; }
 uint32_t scan_win_accent_rgb(void) { return 0x0078D4u; }
 int32_t scan_win_is_german(void) { return 0; }
 int32_t scan_win_single_instance(const uint8_t *name_utf8, size_t name_len) { (void)name_utf8; (void)name_len; return 1; }
-int32_t scan_win_copy_clipboard(const uint8_t *utf8, size_t len) { (void)utf8; (void)len; return -1; }
 int64_t scan_win_save_pdf_dialog(const uint8_t *a, size_t b, const uint8_t *c, size_t d, const uint8_t *e, size_t f, uint8_t *g, size_t h) {
     (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return -1;
-}
-int64_t scan_win_mdns_discover(uint32_t timeout_ms, uint8_t *out_buf, size_t out_cap) {
-    (void)timeout_ms;(void)out_buf;(void)out_cap; return 0;
 }
 int64_t scan_win_ocr_rgba(const uint8_t *a, size_t al, uint32_t b, uint32_t c, const uint8_t *d, size_t e, uint8_t *f, size_t g) {
     (void)a;(void)al;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; return -1;
 }
-int32_t scan_win_decode_jpeg_rgba(const uint8_t *a, size_t b, uint32_t c, uint32_t *d, uint32_t *e, uint32_t *f, uint32_t *g, uint8_t *h, size_t i) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i; return -1;
-}
 int32_t scan_win_apply_icon(void) { return 0; }
-uint64_t scan_win_monotonic_ms(void) { return 0; }
-int64_t scan_win_timestamp_pdf_name(uint8_t *out_buf, size_t out_cap) { (void)out_buf; (void)out_cap; return -1; }
-int32_t scan_win_https_download(const uint8_t *a, size_t b, const uint8_t *c, size_t d, const uint8_t *e, size_t f) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return -1;
-}
-int32_t scan_win_cursor_in_window(float *a, float *b, float *c, float *d) { (void)a;(void)b;(void)c;(void)d; return 0; }
 int32_t scan_win_get_window_rect(int32_t *a, int32_t *b, int32_t *c, int32_t *d, int32_t *e) { (void)a;(void)b;(void)c;(void)d;(void)e; return 0; }
 int32_t scan_win_restore_window_rect(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) { (void)a;(void)b;(void)c;(void)d;(void)e; return 0; }
 int32_t scan_win_tray_init(const uint8_t *a, size_t b, const uint8_t *c, size_t d) { (void)a;(void)b;(void)c;(void)d; return 0; }

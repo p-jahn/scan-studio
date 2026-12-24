@@ -44,6 +44,8 @@ pub enum UiMsg {
     PollTick
     ProbeTick
     HideToTray
+    OcrHoverMove { x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32 }
+    OcrHoverLeave
 }
 
 pub enum BgCmd {
@@ -130,10 +132,7 @@ pub struct UiState {
     pub preview_h: u32 = 0u32
     pub preview_dirty: bool = false
     pub last_preview_key: str = ""
-    pub img_rect_x: f32 = 0.0
-    pub img_rect_y: f32 = 0.0
-    pub img_rect_w: f32 = 0.0
-    pub img_rect_h: f32 = 0.0
+    pub pending_clipboard: Option<str> = .None
 
     // MCP UI state
     pub mcp_settings: LocalMcpSettings
@@ -530,6 +529,13 @@ priv fn draw_scan_tab(
                         let dw = s.preview_w.to_f32() * sc
                         let dh = s.preview_h.to_f32() * sc
                         v.image("scan_img", ui.Size { w: dw, h: dh }, img_id)
+                        v.on_input({ move ev =>
+                            match ev.kind {
+                                .Move => .Send(.OcrHoverMove { x: ev.x, y: ev.y, rx: ev.rect.x, ry: ev.rect.y, rw: ev.rect.w, rh: ev.rect.h })
+                                .Leave => .Send(.OcrHoverLeave)
+                                _ => .Pass
+                            }
+                        })
                     } else {
                         v.text("empty_txt", t(s.lang, "EmptyDocument"), muted_st)
                     }

@@ -4,16 +4,16 @@ Lock {
       name: "abi"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:822d120dcbceec703ec52f949cf866719ab88d403ab1f4047490e943cce72209"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:312b4968254e3d5e8ca731e3d5bc7c20abc4da9557480c115cb0d52ce17968bb"
       path: "pkg/abi"
     }
     LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:ad82aa3fbbe8c603cc2f695880b781d0eff9502a2b529e4788f3897f10c0320d"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:8d0f58c94baea36e66b64c931426f3673f28a199db947d452310556f4c67a2ed"
       path: "pkg/http"
       deps: ["schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -22,15 +22,15 @@ Lock {
       name: "image"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:20bb2bd59db3d646a2e7ef3dceff635e780cf79a132696c479fe00e136ead647"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
       path: "pkg/image"
     }
     LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:be58b0059f69df33adeb0fc3751e03c27b0e687d43dd29049095d7ae8fe3979d"
       path: "pkg/schedule"
       caps: [.Clock]
@@ -39,8 +39,8 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:12c50ad9d1261ebc4885e29dbe527d06834a53ca903b84920c37878ddfd6dd18"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:db457f8da8459849adaf68b9cf0b01a1ccba421094795c0dd6b8e22b614e0be9"
       path: "pkg/tls"
       caps: [.Fs]
     }
@@ -48,8 +48,8 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:52055fb572a5348c14c58b588541f6b779dd2324ebf123060bd4049b35784eb4"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:5b889cde0120ac9d0461bdd60bffd7ac3787cf22d3fb78521d266d775a959403"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
@@ -58,8 +58,8 @@ Lock {
       name: "ui"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:f12bcfc8da00b4aaf89bc4fe67f8993f58a3cbbc6461525ad848e9172dd9b86b"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:ba006ec0627757f1e1b53ea642fc2f28ef4b506ee068c5f06714096e9d806da4"
       path: "pkg/ui"
       deps: ["abi", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens"]
       allow_ffi: true
@@ -69,8 +69,8 @@ Lock {
       name: "ui.app"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:cc25587a9eba6c1d069147a5f3ecbf7614be5b5b8ff8cabbffb81c3195ff948d"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:8a2d2510597a9b55e947485a14ce4d9049d3bcd21e9dede480b06a48eb80c427"
       path: "pkg/ui/app"
       deps: ["ui", "ui.tokens"]
       allow_ffi: true
@@ -79,7 +79,7 @@ Lock {
       name: "ui.authority"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:becf2daec2b004e53ab3c192eceb6ccd186e99515ea31cfb2519bf11d78dea8c"
       path: "pkg/ui/authority"
     }
@@ -87,15 +87,15 @@ Lock {
       name: "ui.doc"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:5b604f3d15ee54015269489d8801e4f8a4d5d52bfffbf588373f41a3d2a0d48a"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:0dbb4f3193e540d100b5ef969e1eb0adecd66db6d2004607a497e573d5a4e837"
       path: "pkg/ui/doc"
     }
     LockedDep {
       name: "ui.handoff"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:587d1706c34fe18da6a54e8c5f68017e59aaa67fbb9d8fd216711550058095f8"
       path: "pkg/ui/handoff"
     }
@@ -103,24 +103,24 @@ Lock {
       name: "ui.render_plan"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:61eddfb718b6327c77a9db731d4fb9791fc780d2bcb02c398fdd46bc77cf3791"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:4b6e58bd06858e69097c89c2047d7648c92327e117e91db5b689b6c8e53baf9d"
       path: "pkg/ui/render_plan"
     }
     LockedDep {
       name: "ui.tokens"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:04d401fd24117d32fd4fdc60c6bc04cc2caee4d5f4699c1d10ae50c550636571"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:723173bbf1b93c0a4665cfe7a8caa41bebd74c4e9836442203e5ff59861bde12"
       path: "pkg/ui/tokens"
     }
     LockedDep {
       name: "xml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "b108fd666fe770887ecaa5fb4b302fbcb70b038a"
-      hash: "blake3:b86796b6f9c655dae5ee65b8ef511ff425570598eddcc361360a1bfda1f9eab5"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
       path: "pkg/xml"
     }
   ]

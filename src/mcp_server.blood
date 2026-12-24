@@ -467,7 +467,7 @@ priv fn dispatch_mcp_tool(
                 if ids.is_empty() { return .Err("No active pages to recognize.") }
                 s.busy = true
                 s.busy_kind = "ocr"
-                s.scan_started_ms = WinPlatform.monotonic_ms()
+                s.scan_started_ms = monotonic_ms()
                 s.scan_expected_secs = .None
                 s.progress_percent = .Some(5u32)
                 s.message = "Recognizing text ..."
@@ -729,7 +729,7 @@ priv layer McpStreamApp(
         if extract_progress_token(body) is .Some(tok) {
             let body_copy: Vec<u8> = Vec.with_capacity<u8>(body.len)
             for b in body { body_copy.push(b) }
-            let now_ms = WinPlatform.monotonic_ms()
+            let now_ms = monotonic_ms()
             std.sync.Shared.with_mutex(active_streams, { mut list =>
                 list.push(ActiveSseStream { conn_id: id, progress_token: tok.clone(), last_sent_ms: now_ms })
             })
@@ -825,7 +825,7 @@ priv fn run_mcp_http_once(
                         }
 
                         // Emit ~1s progress notifications for active SSE streams
-                        let now_mono = WinPlatform.monotonic_ms()
+                        let now_mono = monotonic_ms()
                         let to_notify: Vec<(http.ConnId, str)> = std.sync.Shared.with_mutex(active_streams, { mut list =>
                             let out: Vec<(http.ConnId, str)> = []
                             let alive: Vec<ActiveSseStream> = []

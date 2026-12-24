@@ -73,43 +73,123 @@ pub fn rotate_rgba(src: image.Image, degrees: u32) -> image.Image {
     image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: out }
 }
 
-/// Decodes JPEG to RGBA8 using pure Blood `pkg/image`, falling back to native Win32 WIC (e.g. for HP DNL JPEGs).
-pub fn decode_jpeg_with_fallback(jpeg: [u8], max_edge: u32) -> (image.Image, u32, u32) needs { WinPlatform } fails { image.Error } {
-    let caps = image.Caps { max_pixels: 120_000_000u64, max_chunks: 8192u64 }
-    if (try image.decode(jpeg, caps)) is .Ok(full) {
-        let ow = full.w
-        let oh = full.h
-        let longest = if ow >= oh { ow } else { oh }
-        if max_edge == 0u32 || longest <= max_edge {
-            return (full, ow, oh)
+/// Patches hardware scanner JPEG quirks before calling `image.decode`:
+/// 1. Trailing `RSTm` (`FF D0..D7`) immediately before `EOI` (`FF D9`) emitted by HP eSCL scanners
+///    when `total_mcus % restart_interval == 0`.
+///    Workaround for https://github.com/anomalyco/blood/issues/2347 — remove this patch once
+///    upstream `pkg/image` accepts trailing `RSTm` markers before `EOI`.
+/// 2. `SOF0`/`SOF1`/`SOF2` with `height == 0` followed by a `DNL` (`FF DC`) marker after the scan.
+pub fn patch_scanner_jpeg(jpeg: [u8]) -> Option<Vec<u8>> {
+    let n = jpeg.len
+    if n < 4u64 || jpeg[0u64] != 0xFFu8 || jpeg[1u64] != 0xD8u8 {
+        return .None
+    }
+
+    // Check 1: trailing RSTm (FF D0..D7) immediately before EOI (FF D9)
+    let strip_trailing_rst = n >= 6u64 &&
+        jpeg[n - 2u64] == 0xFFu8 && jpeg[n - 1u64] == 0xD9u8 &&
+        jpeg[n - 4u64] == 0xFFu8 && jpeg[n - 3u64] >= 0xD0u8 && jpeg[n - 3u64] <= 0xD7u8
+
+    // Check 2: SOF with height == 0 + DNL (FF DC) marker
+    let sof_h_off: Option<u64> = .None
+    let dnl_hi: u8 = 0u8
+    let dnl_lo: u8 = 0u8
+    let found_dnl = false
+
+    let i: u64 = 2u64
+    while i + 1u64 < n {
+        if jpeg[i] != 0xFFu8 {
+            i += 1u64
+            continue
         }
-        let scale = max_edge.to_f64() / longest.to_f64()
-        let nw = std.num.max<u32>(1u32, (ow.to_f64() * scale).to_u64().to_u32())
-        let nh = std.num.max<u32>(1u32, (oh.to_f64() * scale).to_u64().to_u32())
-        let resized = image.resize(full, nw, nh)?
-        return (resized, ow, oh)
+        while i + 1u64 < n && jpeg[i + 1u64] == 0xFFu8 { i += 1u64 }
+        if i + 1u64 >= n { break }
+        let m = jpeg[i + 1u64]
+        if m == 0x00u8 || m == 0xD8u8 || (m >= 0xD0u8 && m <= 0xD7u8) {
+            i += 2u64
+            continue
+        }
+        if m == 0xD9u8 { break }
+        if i + 4u64 > n { break }
+        let seg_len = (jpeg[i + 2u64].to_u64() * 256u64) + jpeg[i + 3u64].to_u64()
+        if seg_len < 2u64 || i + 2u64 + seg_len > n { break }
+
+        if (m == 0xC0u8 || m == 0xC1u8 || m == 0xC2u8) && seg_len >= 7u64 {
+            if jpeg[i + 5u64] == 0u8 && jpeg[i + 6u64] == 0u8 {
+                sof_h_off = .Some(i + 5u64)
+            }
+        } else if m == 0xDCu8 && seg_len >= 4u64 && sof_h_off is .Some(_) {
+            dnl_hi = jpeg[i + 4u64]
+            dnl_lo = jpeg[i + 5u64]
+            if dnl_hi != 0u8 || dnl_lo != 0u8 {
+                found_dnl = true
+                break
+            }
+        }
+
+        i += 2u64 + seg_len
+        if m == 0xDAu8 {
+            if sof_h_off is .None { break }
+            // Scan past entropy-coded data to find DNL marker
+            while i + 1u64 < n {
+                if jpeg[i] == 0xFFu8 && jpeg[i + 1u64] != 0x00u8 && jpeg[i + 1u64] != 0xFFu8 &&
+                   !(jpeg[i + 1u64] >= 0xD0u8 && jpeg[i + 1u64] <= 0xD7u8) {
+                    break
+                }
+                i += 1u64
+            }
+        }
     }
-    let orig_w: u32 = 0u32
-    let orig_h: u32 = 0u32
-    let out_w: u32 = 0u32
-    let out_h: u32 = 0u32
-    let empty: Vec<u8> = []
-    let probe = WinPlatform.decode_jpeg_rgba(jpeg, max_edge, mut orig_w, mut orig_h, mut out_w, mut out_h, mut empty.items.slice_mut(0u64, 0u64))
-    if probe < 0i32 || out_w == 0u32 || out_h == 0u32 {
-        fail image.Error.Malformed
+
+    if !strip_trailing_rst && !found_dnl {
+        return .None
     }
-    let total = out_w.to_u64() * out_h.to_u64() * 4u64
-    let buf: Vec<u8> = Vec.with_capacity<u8>(total)
-    for _ in 0..total { buf.push(0u8) }
-    let rc = WinPlatform.decode_jpeg_rgba(jpeg, max_edge, mut orig_w, mut orig_h, mut out_w, mut out_h, mut buf.items.slice_mut(0u64, total))
-    if rc != 0i32 {
-        fail image.Error.Malformed
+
+    let out_len = if strip_trailing_rst { n - 2u64 } else { n }
+    let out: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    if strip_trailing_rst {
+        for b in jpeg[0u64..(n - 4u64)] { out.push(b) }
+        out.push(0xFFu8)
+        out.push(0xD9u8)
+    } else {
+        for b in jpeg { out.push(b) }
     }
-    (image.Image { w: out_w, h: out_h, pixels: buf }, orig_w, orig_h)
+    if found_dnl {
+        if sof_h_off is .Some(off) {
+            if off + 1u64 < out.len() {
+                out[off] = dnl_hi
+                out[off + 1u64] = dnl_lo
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Decodes JPEG to RGBA8 using pure Blood `pkg/image` (with scanner JPEG quirk patching).
+pub fn decode_jpeg_with_fallback(jpeg: [u8], max_edge: u32) -> (image.Image, u32, u32) fails { image.Error } {
+    let caps = image.Caps { max_pixels: 120_000_000u64, max_chunks: 8192u64 }
+    let decoded = match try image.decode(jpeg, caps) {
+        .Ok(full) => full
+        .Err(err) => {
+            let .Some(patched) = patch_scanner_jpeg(jpeg) else { fail err }
+            image.decode(patched.view_of(), caps)?
+        }
+    }
+    let ow = decoded.w
+    let oh = decoded.h
+    let longest = if ow >= oh { ow } else { oh }
+    if max_edge == 0u32 || longest <= max_edge {
+        return (decoded, ow, oh)
+    }
+    let scale = max_edge.to_f64() / longest.to_f64()
+    let nw = std.num.max<u32>(1u32, (ow.to_f64() * scale).to_u64().to_u32())
+    let nh = std.num.max<u32>(1u32, (oh.to_f64() * scale).to_u64().to_u32())
+    let resized = image.resize(decoded, nw, nh)?
+    (resized, ow, oh)
 }
 
 /// Encodes an adjusted page JPEG for PDF export (returns original bytes when neutral).
-pub fn export_page_jpeg(raw_jpeg: [u8], adj: ImageAdjustments, quality: u32) -> Vec<u8> needs { WinPlatform } fails { image.Error } {
+pub fn export_page_jpeg(raw_jpeg: [u8], adj: ImageAdjustments, quality: u32) -> Vec<u8> fails { image.Error } {
     if adjustments_is_neutral(adj) {
         let copy: Vec<u8> = Vec.with_capacity<u8>(raw_jpeg.len)
         for b in raw_jpeg { copy.push(b) }

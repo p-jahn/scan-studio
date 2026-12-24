@@ -21,7 +21,7 @@ pub struct DocError {
     pub message: str
 }
 
-pub fn page_from_jpeg(id: str, move jpeg: Vec<u8>, dpi: u32, color_mode: str, default_lang: str) -> ScanPage needs { WinPlatform } fails { image.Error } {
+pub fn page_from_jpeg(id: str, move jpeg: Vec<u8>, dpi: u32, color_mode: str, default_lang: str) -> ScanPage fails { image.Error } {
     let (preview, w, h) = decode_jpeg_with_fallback(jpeg.view_of(), 1200u32)?
     let mode = if color_mode == "Farbe" {
         "RGB24"

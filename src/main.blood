@@ -1,6 +1,200 @@
 namespace scan_studio
 
-priv fn run_cli_paddle_test(jpg_path: str) -> u8 needs { std.sys.Host, WinPlatform } {
+priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinPlatform, ui.WindowHost } {
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let profile = default_profile_dir()
+    let export_dir = default_export_dir()
+    let lang: Lang = if detect_german() { .De } else { .En }
+    let dark = detect_dark_mode()
+
+    let sess = session_new(profile, export_dir, lang)
+    sess.device = .Some(PrinterDevice {
+        name: "DeskJet 2700 All-in-One Printer series"
+        address: "http://192.168.1.42:8080/"
+        uuid: .Some("fixture-deskjet-2700")
+    })
+    sess.capabilities = .Some(ScannerCapabilities {
+        model: "DeskJet 2700 All-in-One Printer series"
+        resolutions: [75u32, 100u32, 200u32, 300u32]
+        color_modes: ["RGB24", "Grayscale8"]
+        max_width: 2550u32
+        max_height: 3508u32
+        version: "2.63"
+        uuid: .Some("fixture-deskjet-2700")
+    })
+    sess.status = .Some(DeviceStatus {
+        printer: "Idle"
+        scanner: "Idle"
+        ink: "Black 80%, Color 65%"
+        calibration: "OK"
+    })
+
+    // Inject real DeskJet 2700 JPEG fixtures via pure-Blood decoder
+    let jpg1 = try { std.sys.Fs.read("fixtures/local/deskjet-2700/page-01-200dpi-gray.jpg")? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Missing fixture page-01-200dpi-gray.jpg")
+            return 1u8
+        }
+    }
+    let p1 = try { page_from_jpeg("page-1", move jpg1, 200u32, "Grayscale8", "de-DE")? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to decode fixture page-01")
+            return 1u8
+        }
+    }
+    p1.ocr_backend = if paddle_is_installed(profile) { .Paddle } else { .Windows }
+    let ocr1 = if paddle_is_installed(profile) {
+        try recognize_rgba_paddle(profile, p1.preview.clone(), p1.pixel_width, p1.pixel_height, p1.adjustments)
+    } else {
+        try recognize_rgba_windows(p1.preview.clone(), p1.pixel_width, p1.pixel_height, "de-DE", p1.adjustments)
+    }
+    let p1_words: u64 = match ocr1 {
+        .Ok(o) => {
+            let n = o.words.len()
+            p1.ocr = .Some(o)
+            n
+        }
+        .Err(_) => 0u64
+    }
+    doc_add_page(mut sess.doc, move p1)
+
+    let jpg2 = try { std.sys.Fs.read("fixtures/local/deskjet-2700/page-02-300dpi-color.jpg")? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Missing fixture page-02-300dpi-color.jpg")
+            return 1u8
+        }
+    }
+    let p2 = try { page_from_jpeg("page-2", move jpg2, 300u32, "RGB24", "de-DE")? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to decode fixture page-02")
+            return 1u8
+        }
+    }
+    p2.adjustments = ImageAdjustments { brightness: 12i32, contrast: 18i32, saturation: 20i32 }
+    doc_add_page(mut sess.doc, move p2)
+
+    let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+    defer std.sync.Shared.release_mutex(move shared)
+
+    let r = ui.app.Runner.open_headless<WinId, UiMsg>(ui.BackingScale.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(10u64)
+
+    let ui_state = UiState {
+        lang: lang
+        dark: dark
+        accent_rgb: WinPlatform.accent_rgb()
+        selected_page_id: .Some("page-1")
+        preserve_selection_once: true
+        preview_dirty: true
+        mcp_settings: LocalMcpSettings { enabled: true, port: 52743u16, bearer_token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+        mcp_status: "MCP: http://127.0.0.1:52743/mcp"
+        paddle_installed: paddle_is_installed(profile)
+        exe_path: current_exe_path()
+    }
+    sync_ui_from_session(mut ui_state, shared)
+
+    let shot1 = std.path.join(out_dir, "01-scan-paddle-ocr.png")
+    let shot2 = std.path.join(out_dir, "02-color-adjusted.png")
+    let shot3 = std.path.join(out_dir, "03-mcp-tab.png")
+    let ok1 = false
+    let ok2 = false
+    let ok3 = false
+    let clip_ok = false
+    let stage: u64 = 0u64
+    let img_key = ui.key("window_stack").child("root").child("scan_tab").child("scan_cols").child("center_panel").child("prev_frame").child("scan_img")
+
+    while r.next(
+        mut ui_state,
+        { s, mut sh =>
+            let spec = ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 1160.0, h: 780.0 }
+                    close: .Close
+                    visible: true
+                }
+                theme: ui_theme_token(s.dark)
+            }
+            sh.window_with(.Main, "Scan Studio", spec)
+            sh.every("step", std.time.millis(16i64), .PollTick)
+        },
+        draw_app,
+        { mut _s, move _msg, mut _cmds => },
+    ) {
+        if stage == 0u64 {
+            let _ = r.with_window(.Main, { mut win =>
+                upload_preview_if_needed(mut ui_state, shared, mut win)
+            })
+            r.invalidate(.Main)
+            stage = 1u64
+        } else if stage == 1u64 {
+            if r.find_slot(.Main) is .Some(ix) {
+                if r.take_slot(ix) is .Some(slot) {
+                    if slot.session.scene.rect_of(img_key) is .Some(rect) {
+                        let target_pt: Option<(f32, f32)> = std.sync.Shared.with_mutex(shared, { ss =>
+                            if doc_find_index(ss.doc, "page-1", false) is .Some(idx) {
+                                let p = ss.doc.pages[idx]
+                                if p.ocr is .Some(o) && !o.words.is_empty() {
+                                    let w = o.words[0u64]
+                                    let nx = ((w.bounds.x + w.bounds.width * 0.5) / p.pixel_width.to_f64()).to_f32()
+                                    let ny = ((w.bounds.y + w.bounds.height * 0.5) / p.pixel_height.to_f64()).to_f32()
+                                    return .Some((rect.x + nx * rect.w, rect.y + ny * rect.h))
+                                }
+                            }
+                            .None
+                        })
+                        if target_pt is .Some((hx, hy)) {
+                            update_ocr_hover(mut ui_state, shared, hx, hy, rect.x, rect.y, rect.w, rect.h)
+                        }
+                    }
+                    r.restore_slot(ix, move slot)
+                }
+            }
+            r.invalidate(.Main)
+            stage = 2u64
+        } else if stage == 2u64 {
+            let _ = r.with_window(.Main, { mut win =>
+                ok1 = win.screenshot(shot1)
+            })
+            ui_state.selected_page_id = .Some("page-2")
+            ui_state.hovered_ocr_word = ""
+            ui_state.preview_dirty = true
+            sync_ui_from_session(mut ui_state, shared)
+            let _ = r.with_window(.Main, { mut win =>
+                upload_preview_if_needed(mut ui_state, shared, mut win)
+            })
+            r.invalidate(.Main)
+            stage = 3u64
+        } else if stage == 3u64 {
+            let _ = r.with_window(.Main, { mut win =>
+                ok2 = win.screenshot(shot2)
+                let cfg = format_mcp_client_config(ui_state.mcp_settings, ui_state.exe_path, false)
+                clip_ok = win.clipboard_write(cfg)
+            })
+            ui_state.tab = 2u64
+            if clip_ok {
+                ui_state.mcp_status = t(ui_state.lang, "McpCopied")
+            }
+            r.invalidate(.Main)
+            stage = 4u64
+        } else if stage == 4u64 {
+            let _ = r.with_window(.Main, { mut win =>
+                ok3 = win.screenshot(shot3)
+            })
+            r.request_quit()
+            stage = 5u64
+        }
+    }
+
+    let _ = try std.sys.Stdio.write_out("Proof screenshots (headless D3D12, zero visible windows):\n")
+    let _ = try std.sys.Stdio.write_out("  page-1 OCR words=${p1_words}, hover='${ui_state.hovered_ocr_word}', clipboard_write=${clip_ok}\n")
+    let _ = try std.sys.Stdio.write_out("  1) ${shot1} ok=${ok1}\n")
+    let _ = try std.sys.Stdio.write_out("  2) ${shot2} ok=${ok2}\n")
+    let _ = try std.sys.Stdio.write_out("  3) ${shot3} ok=${ok3}\n")
+    if ok1 && ok2 && ok3 { 0u8 } else { 1u8 }
+}
+
+priv fn run_cli_paddle_test(jpg_path: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
     let profile = default_profile_dir()
     if !paddle_is_installed(profile) {
         let _ = try std.sys.Stdio.write_out("Downloading and verifying PaddleOCR...\n")
@@ -147,7 +341,7 @@ priv fn bg_worker_loop(
                     let pdir = std.sync.Shared.with_mutex(shared, { mut ss =>
                         ss.busy = true
                         ss.busy_kind = "download"
-                        ss.scan_started_ms = WinPlatform.monotonic_ms()
+                        ss.scan_started_ms = monotonic_ms()
                         ss.scan_expected_secs = .None
                         ss.progress_percent = .Some(10u32)
                         ss.message = "Downloading PaddleOCR (ONNX Runtime + PP-OCRv5 models) ..."
@@ -278,7 +472,6 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
         let icon_applied = false
         let need_bring_to_front = false
         let auto_ocr_sent_key = ""
-        let img_key = ui.key("window_stack").child("root").child("scan_tab").child("scan_cols").child("center_panel").child("prev_frame").child("scan_img")
         while r.next(
             mut ui_state,
             { s, mut sh =>
@@ -531,9 +724,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                     .PickMcpTransport(i) => s.mcp_transport_idx = i
                     .CopyMcpConfig => {
                         let cfg = format_mcp_client_config(s.mcp_settings, s.exe_path, s.mcp_transport_idx == 1u64)
-                        if copy_to_clipboard(cfg) {
-                            s.mcp_status = t(s.lang, "McpCopied")
-                        }
+                        s.pending_clipboard = .Some(cfg)
                     }
                     .ProbeTick => {
                         s.accent_rgb = WinPlatform.accent_rgb()
@@ -563,9 +754,8 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                                 cmds.quit()
                             }
                         }
-                        let now_ms = WinPlatform.monotonic_ms()
+                        let now_ms = monotonic_ms()
                         std.sync.Shared.with_mutex(shared, { mut ss => session_tick_progress(mut ss, now_ms) })
-                        update_ocr_hover(mut s, shared)
                         loop {
                             match ev_ch.try_recv() {
                                 .Ok(ev) => match ev {
@@ -608,6 +798,12 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         s.hidden_in_tray = true
                         s.hovered_ocr_word = ""
                     }
+                    .OcrHoverMove { x, y, rx, ry, rw, rh } => {
+                        update_ocr_hover(mut s, shared, x, y, rx, ry, rw, rh)
+                    }
+                    .OcrHoverLeave => {
+                        s.hovered_ocr_word = ""
+                    }
                 }
                 sync_ui_from_session(mut s, shared)
                 // Auto-run local OCR on newly scanned/selected pages when enabled and ready.
@@ -645,15 +841,16 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                     last_geom = WindowGeometry { x: gx, y: gy, width: gw, height: gh, maximized: gmax != 0i32 }
                 }
             }
-            if r.find_slot(.Main) is .Some(ix) {
-                if r.take_slot(ix) is .Some(slot) {
-                    if slot.session.scene.rect_of(img_key) is .Some(rect) {
-                        ui_state.img_rect_x = rect.x
-                        ui_state.img_rect_y = rect.y
-                        ui_state.img_rect_w = rect.w
-                        ui_state.img_rect_h = rect.h
-                    }
-                    r.restore_slot(ix, move slot)
+            let clip_opt = ui_state.pending_clipboard.clone()
+            if clip_opt is .Some(clip_text) {
+                ui_state.pending_clipboard = .None
+                let wrote = false
+                let _ = r.with_window(.Main, { mut win =>
+                    wrote = win.clipboard_write(clip_text)
+                })
+                if wrote {
+                    ui_state.mcp_status = t(ui_state.lang, "McpCopied")
+                    r.invalidate(.Main)
                 }
             }
             if ui_state.preview_dirty {
@@ -687,8 +884,14 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
 priv fn update_ocr_hover(
     mut s: UiState,
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
-) needs { WinPlatform } {
-    if s.hidden_in_tray || s.tab != 0u64 || s.picker_open || s.showing_preview || !s.ocr_enabled || s.img_rect_w <= 1.0 || s.img_rect_h <= 1.0 {
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+) {
+    if s.hidden_in_tray || s.tab != 0u64 || s.picker_open || s.showing_preview || !s.ocr_enabled || rw <= 1.0 || rh <= 1.0 {
         s.hovered_ocr_word = ""
         return
     }
@@ -696,20 +899,12 @@ priv fn update_ocr_hover(
         s.hovered_ocr_word = ""
         return
     }
-    let cx: f32 = 0.0
-    let cy: f32 = 0.0
-    let win_w: f32 = 0.0
-    let win_h: f32 = 0.0
-    if WinPlatform.cursor_in_window(mut cx, mut cy, mut win_w, mut win_h) == 0i32 {
+    if cx < rx || cx > rx + rw || cy < ry || cy > ry + rh {
         s.hovered_ocr_word = ""
         return
     }
-    if cx < s.img_rect_x || cx > s.img_rect_x + s.img_rect_w || cy < s.img_rect_y || cy > s.img_rect_y + s.img_rect_h {
-        s.hovered_ocr_word = ""
-        return
-    }
-    let nx = ((cx - s.img_rect_x) / s.img_rect_w).to_f64()
-    let ny = ((cy - s.img_rect_y) / s.img_rect_h).to_f64()
+    let nx = ((cx - rx) / rw).to_f64()
+    let ny = ((cy - ry) / rh).to_f64()
 
     let (hit, anchor_nx, anchor_ny): (str, f64, f64) = std.sync.Shared.with_mutex(shared, { ss =>
         let .Some(idx) = doc_find_index(ss.doc, sid, false) else { return ("", 0.0, 0.0) }
@@ -747,8 +942,8 @@ priv fn update_ocr_hover(
     })
     s.hovered_ocr_word = hit
     if !s.hovered_ocr_word.is_empty() {
-        s.hover_x = s.img_rect_x + anchor_nx.to_f32() * s.img_rect_w
-        s.hover_y = s.img_rect_y + anchor_ny.to_f32() * s.img_rect_h
+        s.hover_x = rx + anchor_nx.to_f32() * rw
+        s.hover_y = ry + anchor_ny.to_f32() * rh
     }
 }
 
@@ -792,7 +987,14 @@ pub fn main() -> u8 {
             }
         }
         if args.len() >= 2u64 && args[0u64] == "--paddle-test" {
-            return run_cli_paddle_test(args[1u64])
+            return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+                run_cli_paddle_test(args[1u64])
+            }
+        }
+        if args.len() >= 2u64 && args[0u64] == "--proof-screenshots" {
+            return provide { ui.WindowHost } {
+                run_cli_proof_screenshots(args[1u64])
+            }
         }
         let start_hidden = args.len() >= 1u64 && args[0u64] == "--background"
         provide { ui.WindowHost } {

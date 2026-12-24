@@ -96,28 +96,26 @@ test "pdf export produces valid PDF with JPEG XObject and invisible OCR text" {
 }
 
 test "document add, remove, restore, reorder, and save lifecycle" {
-    provide { WinPlatform } {
-        let px: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
-        let img = image.Image { w: 1u32, h: 1u32, pixels: px }
-        let jpeg = image.jpeg_encode_420(img, 80u32)?
-        let doc = doc_new("doc1")
-        doc_add_page(mut doc, page_from_jpeg("p1", move jpeg.clone(), 75u32, "RGB24", "en-US")?)
-        doc_add_page(mut doc, page_from_jpeg("p2", move jpeg, 75u32, "RGB24", "en-US")?)
-        assert doc_active_count(doc) == 2u64
-        doc_reorder_active(mut doc, ["p2", "p1"])?
-        let ids = doc_active_ids(doc)
-        assert ids[0u64] == "p2"
-        assert ids[1u64] == "p1"
-        doc_remove_pages(mut doc, ["p2"])?
-        assert doc_active_count(doc) == 1u64
-        assert doc_removed_count(doc) == 1u64
-        doc_restore_pages(mut doc, ["p2"])?
-        assert doc_active_count(doc) == 2u64
-        doc_remove_pages(mut doc, ["p1"])?
-        doc_mark_saved(mut doc)
-        assert doc_removed_count(doc) == 0u64
-        assert !doc.dirty
-    }
+    let px: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
+    let img = image.Image { w: 1u32, h: 1u32, pixels: px }
+    let jpeg = image.jpeg_encode_420(img, 80u32)?
+    let doc = doc_new("doc1")
+    doc_add_page(mut doc, page_from_jpeg("p1", move jpeg.clone(), 75u32, "RGB24", "en-US")?)
+    doc_add_page(mut doc, page_from_jpeg("p2", move jpeg, 75u32, "RGB24", "en-US")?)
+    assert doc_active_count(doc) == 2u64
+    doc_reorder_active(mut doc, ["p2", "p1"])?
+    let ids = doc_active_ids(doc)
+    assert ids[0u64] == "p2"
+    assert ids[1u64] == "p1"
+    doc_remove_pages(mut doc, ["p2"])?
+    assert doc_active_count(doc) == 1u64
+    assert doc_removed_count(doc) == 1u64
+    doc_restore_pages(mut doc, ["p2"])?
+    assert doc_active_count(doc) == 2u64
+    doc_remove_pages(mut doc, ["p1"])?
+    doc_mark_saved(mut doc)
+    assert doc_removed_count(doc) == 0u64
+    assert !doc.dirty
 }
 
 test "expected_scan_seconds returns timing for DeskJet 2700" {
@@ -125,4 +123,138 @@ test "expected_scan_seconds returns timing for DeskJet 2700" {
     assert t1 is .Some(_)
     let t2 = expected_scan_seconds("Other Scanner", 2550u32, 3508u32, 75u32, "RGB24", true, true)
     assert t2 is .None
+}
+
+test "jpeg patcher handles trailing RSTm before EOI (blood#2347)" {
+    let base: Vec<u8> = [
+        // SOI
+        0xffu8, 0xd8u8,
+        // DQT (table 0, 8-bit, all 1s)
+        0xffu8, 0xdbu8, 0x00u8, 0x43u8, 0x00u8,
+        1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8, 1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+        1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8, 1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+        1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8, 1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+        1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8, 1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+        // SOF0: 8-bit, 8x8, 1 component
+        0xffu8, 0xc0u8, 0x00u8, 0x0bu8, 0x08u8, 0x00u8, 0x08u8, 0x00u8, 0x08u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        // DHT DC0
+        0xffu8, 0xc4u8, 0x00u8, 0x14u8, 0x00u8,
+        1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0x00u8,
+        // DHT AC0
+        0xffu8, 0xc4u8, 0x00u8, 0x14u8, 0x10u8,
+        1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+        0x00u8,
+        // DRI = 1
+        0xffu8, 0xddu8, 0x00u8, 0x04u8, 0x00u8, 0x01u8,
+        // SOS
+        0xffu8, 0xdau8, 0x00u8, 0x08u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x3fu8, 0x00u8,
+        0x3fu8,
+        // Trailing RST0 + EOI
+        0xffu8, 0xd0u8, 0xffu8, 0xd9u8,
+    ]
+    let (img, ow, oh) = decode_jpeg_with_fallback(base.view_of(), 0u32)?
+    assert ow == 8u32 && oh == 8u32 && img.w == 8u32 && img.h == 8u32
+}
+
+test "mdns query builder and response parser resolve eSCL URLs" {
+    let q = mdns_build_ptr_query("_uscan._tcp.local")
+    assert q.len() > 16u64
+    assert q[5u64] == 1u8
+
+    // Minimal DNS response: 0 questions, 2 answers (SRV + A)
+    let pkt: Vec<u8> = [
+        0u8, 0u8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8,
+        // Answer 1: "hp._uscan._tcp.local" SRV (33) -> port 8080, target "hp.local"
+        2u8, 'h', 'p', 6u8, '_', 'u', 's', 'c', 'a', 'n', 4u8, '_', 't', 'c', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 33u8, 0u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 16u8,
+        0u8, 0u8, 0u8, 0u8, 0x1fu8, 0x90u8,
+        2u8, 'h', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        // Answer 2: "hp.local" A (1) -> 192.168.1.42
+        2u8, 'h', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8,
+        192u8, 168u8, 1u8, 42u8,
+    ]
+    let srvs: Vec<MdnsSrv> = []
+    let hosts: Vec<MdnsHost> = []
+    mdns_parse_packet(pkt.view_of(), mut srvs, mut hosts)
+    let urls = mdns_resolve_urls(srvs.view_of(), hosts.view_of())
+    assert urls.len() == 1u64
+    assert urls[0u64] == "http://192.168.1.42:8080/"
+}
+
+test "paddle ocr pure-blood box extraction, sorting, and ctc decode" {
+    // 16x16 probability map with one high-confidence 6x4 blob
+    let prob: Vec<f32> = []
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let v: f32 = if x >= 4u64 && x <= 9u64 && y >= 5u64 && y <= 8u64 { 0.9 } else { 0.0 }
+            prob.push(v)
+        }
+    }
+    let boxes = det_extract_boxes(prob.view_of(), 16u32, 16u32, 160u32, 160u32)
+    assert boxes.len() == 1u64
+
+    // CTC decode: classes [blank=0, 'H'=1, 'i'=2, ' '=3, '!'=4]
+    let dict: Vec<str> = ["H", "i", " ", "!"]
+    let logits: Vec<f32> = [
+        0.0, 9.0, 0.0, 0.0, 0.0, // H
+        0.0, 9.0, 0.0, 0.0, 0.0, // H (collapsed)
+        0.0, 0.0, 9.0, 0.0, 0.0, // i
+        0.0, 0.0, 0.0, 9.0, 0.0, // space
+        0.0, 0.0, 0.0, 0.0, 9.0, // !
+    ]
+    let words: Vec<RecognizedWord> = []
+    ctc_decode_words(logits.view_of(), 5u64, 5u64, dict.view_of(), boxes[0u64], false, 1.0, 1.0, mut words)
+    assert words.len() == 2u64
+    assert words[0u64].text == "Hi"
+    assert words[1u64].text == "!"
+}
+
+test "pure-blood clock and timestamp pdf name" {
+    provide { std.sys.Clock.Live } {
+        let t0 = monotonic_ms()
+        let name = default_timestamp_pdf_name()
+        assert t0 > 0u64
+        assert name.starts_with("Scan-")
+        assert name.ends_with(".pdf")
+        assert name.len() == 26u64
+    }
+}
+
+test "real DeskJet 2700 JPEG fixtures decode and run OCR headlessly" {
+    provide { std.sys.Host, WinPlatform } {
+        let p1 = "fixtures/local/deskjet-2700/page-01-200dpi-gray.jpg"
+        if (std.sys.Fs.exists(p1) ?? false) {
+            let jpg1 = std.sys.Fs.read(p1)?
+            let (img1, ow1, oh1) = decode_jpeg_with_fallback(jpg1.view_of(), 1600u32)?
+            assert ow1 == 1653u32 && oh1 == 2338u32
+            assert img1.w > 0u32 && img1.h > 0u32
+
+            // Exercise Windows OCR headlessly on the real scanned JPEG fixture
+            let win_res = try recognize_rgba_windows(img1, ow1, oh1, "de-DE", ImageAdjustments {})
+            if win_res is .Ok(ocr_de) {
+                assert ocr_de.words.len() > 0u64
+            } else {
+                let win_en = try recognize_rgba_windows(img1, ow1, oh1, "en-US", ImageAdjustments {})
+                if win_en is .Ok(ocr_en) {
+                    assert ocr_en.words.len() > 0u64
+                }
+            }
+
+            // Exercise pure-Blood PaddleOCR pipeline headlessly when models are installed
+            let profile = default_profile_dir()
+            if paddle_is_installed(profile) {
+                let pad_res = recognize_rgba_paddle(profile, img1, ow1, oh1, ImageAdjustments {})?
+                assert pad_res.words.len() > 0u64
+            }
+        }
+        let p2 = "fixtures/local/deskjet-2700/page-02-300dpi-color.jpg"
+        if (std.sys.Fs.exists(p2) ?? false) {
+            let jpg2 = std.sys.Fs.read(p2)?
+            let (img2, ow2, oh2) = decode_jpeg_with_fallback(jpg2.view_of(), 1200u32)?
+            assert ow2 == 2480u32 && oh2 == 3508u32
+            assert img2.w > 0u32 && img2.h > 0u32
+        }
+    }
 }

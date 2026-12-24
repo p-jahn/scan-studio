@@ -29,6 +29,14 @@ pub struct OcrError {
     pub message: str
 }
 
+@derive(Copy, Eq, Show)
+pub struct DetBox {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
 priv fn parse_ocr_tsv(text: str, sx: f64, sy: f64) -> Vec<RecognizedWord> {
     let words: Vec<RecognizedWord> = []
     for line in text.lines() {
@@ -99,38 +107,464 @@ pub fn recognize_rgba_windows(
     PageOcr { backend: .Windows, language: language.clone(), adjustments: adj, words: words }
 }
 
-/// Runs local PaddleOCR (PP-OCRv5 via dynamically loaded Microsoft ONNX Runtime C API) on an RGBA image.
+// ── Pure Blood PaddleOCR (PP-OCRv5) Pre/Post-Processing Pipeline ────────────
+
+priv fn ceil_u32(v: f32) -> u32 {
+    if v <= 0.0 { return 0u32 }
+    let n = v.to_u64()
+    if n.to_f32() < v { (n + 1u64).to_u32() } else { n.to_u32() }
+}
+
+priv fn sample_bilinear_rgb(rgba: [u8], sw: u32, sh: u32, fx_in: f32, fy_in: f32) -> (f32, f32, f32) {
+    let max_x = (sw - 1u32).to_f32()
+    let max_y = (sh - 1u32).to_f32()
+    let fx = if fx_in < 0.0 { 0.0 } else if fx_in > max_x { max_x } else { fx_in }
+    let fy = if fy_in < 0.0 { 0.0 } else if fy_in > max_y { max_y } else { fy_in }
+
+    let x0 = fx.to_u64()
+    let y0 = fy.to_u64()
+    let sw64 = sw.to_u64()
+    let sh64 = sh.to_u64()
+    let x1 = if x0 + 1u64 < sw64 { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < sh64 { y0 + 1u64 } else { y0 }
+    let dx = fx - x0.to_f32()
+    let dy = fy - y0.to_f32()
+
+    let p00 = (y0 * sw64 + x0) * 4u64
+    let p10 = (y0 * sw64 + x1) * 4u64
+    let p01 = (y1 * sw64 + x0) * 4u64
+    let p11 = (y1 * sw64 + x1) * 4u64
+
+    let w00 = (1.0 - dx) * (1.0 - dy)
+    let w10 = dx * (1.0 - dy)
+    let w01 = (1.0 - dx) * dy
+    let w11 = dx * dy
+
+    let r = rgba[p00].to_f32() * w00 + rgba[p10].to_f32() * w10 + rgba[p01].to_f32() * w01 + rgba[p11].to_f32() * w11
+    let g = rgba[p00 + 1u64].to_f32() * w00 + rgba[p10 + 1u64].to_f32() * w10 + rgba[p01 + 1u64].to_f32() * w01 + rgba[p11 + 1u64].to_f32() * w11
+    let b = rgba[p00 + 2u64].to_f32() * w00 + rgba[p10 + 2u64].to_f32() * w10 + rgba[p01 + 2u64].to_f32() * w01 + rgba[p11 + 2u64].to_f32() * w11
+    (r, g, b)
+}
+
+/// Extracts text bounding boxes from a DBNet probability map via 4-connected BFS and unclip expansion.
+pub fn det_extract_boxes(prob_map: [f32], dw: u32, dh: u32, img_w: u32, img_h: u32) -> Vec<DetBox> {
+    let dw64 = dw.to_u64()
+    let dh64 = dh.to_u64()
+    let plane = dw64 * dh64
+    let boxes: Vec<DetBox> = []
+    if prob_map.len < plane || dw == 0u32 || dh == 0u32 { return boxes }
+
+    let sx_det = img_w.to_f32() / dw.to_f32()
+    let sy_det = img_h.to_f32() / dh.to_f32()
+
+    let visited: Vec<u8> = Vec.with_capacity<u8>(plane)
+    for _ in 0..plane { visited.push(0u8) }
+    let queue: Vec<u64> = Vec.with_capacity<u64>(4096u64)
+
+    for y in 0..dh64 {
+        for x in 0..dw64 {
+            let start = y * dw64 + x
+            if visited[start] != 0u8 || prob_map[start] < 0.3 { continue }
+            visited[start] = 1u8
+            queue.clear()
+            queue.push(start)
+            let qh: u64 = 0u64
+            let min_x = x
+            let max_x = x
+            let min_y = y
+            let max_y = y
+            let score_sum: f32 = 0.0
+            let area: u64 = 0u64
+
+            while qh < queue.len() {
+                let cur = queue[qh]
+                qh += 1u64
+                let cy = cur / dw64
+                let cx = cur % dw64
+                score_sum += prob_map[cur]
+                area += 1u64
+                if cx < min_x { min_x = cx }
+                if cx > max_x { max_x = cx }
+                if cy < min_y { min_y = cy }
+                if cy > max_y { max_y = cy }
+
+                if cx > 0u64 {
+                    let ni = cur - 1u64
+                    if visited[ni] == 0u8 && prob_map[ni] >= 0.3 {
+                        visited[ni] = 1u8
+                        queue.push(ni)
+                    }
+                }
+                if cx + 1u64 < dw64 {
+                    let ni = cur + 1u64
+                    if visited[ni] == 0u8 && prob_map[ni] >= 0.3 {
+                        visited[ni] = 1u8
+                        queue.push(ni)
+                    }
+                }
+                if cy > 0u64 {
+                    let ni = cur - dw64
+                    if visited[ni] == 0u8 && prob_map[ni] >= 0.3 {
+                        visited[ni] = 1u8
+                        queue.push(ni)
+                    }
+                }
+                if cy + 1u64 < dh64 {
+                    let ni = cur + dw64
+                    if visited[ni] == 0u8 && prob_map[ni] >= 0.3 {
+                        visited[ni] = 1u8
+                        queue.push(ni)
+                    }
+                }
+            }
+
+            let bw = max_x - min_x + 1u64
+            let bh = max_y - min_y + 1u64
+            let mean_score = score_sum / area.to_f32()
+            if area >= 8u64 && bw >= 3u64 && bh >= 3u64 && mean_score >= 0.45 && boxes.len() < 2048u64 {
+                let min_dim = if bh < bw { bh } else { bw }
+                let unclip = min_dim.to_f32() * 0.45
+                let pad_x = unclip * 1.1
+                let pad_y = unclip * 0.85
+                let x0 = std.num.clamp<f32>((min_x.to_f32() - pad_x) * sx_det, 0.0, img_w.to_f32())
+                let y0 = std.num.clamp<f32>((min_y.to_f32() - pad_y) * sy_det, 0.0, img_h.to_f32())
+                let x1 = std.num.clamp<f32>(((max_x + 1u64).to_f32() + pad_x) * sx_det, 0.0, img_w.to_f32())
+                let y1 = std.num.clamp<f32>(((max_y + 1u64).to_f32() + pad_y) * sy_det, 0.0, img_h.to_f32())
+                if x1 - x0 >= 4.0 && y1 - y0 >= 4.0 {
+                    boxes.push(DetBox { x0: x0, y0: y0, x1: x1, y1: y1 })
+                }
+            }
+        }
+    }
+    boxes
+}
+
+/// Sorts detected text boxes into top-to-bottom, left-to-right reading order.
+pub fn sort_boxes_reading_order(mut boxes: Vec<DetBox>) {
+    let n = boxes.len()
+    if n <= 1u64 { return }
+    boxes.sort_by({ a, b =>
+        if a.y0 < b.y0 { .Less }
+        else if a.y0 > b.y0 { .Greater }
+        else if a.x0 < b.x0 { .Less }
+        else if a.x0 > b.x0 { .Greater }
+        else { .Equal }
+    })
+    let i: u64 = 0u64
+    while i < n {
+        let line_y0 = boxes[i].y0
+        let raw_h = boxes[i].y1 - boxes[i].y0
+        let line_h = if raw_h < 4.0 { 4.0 } else { raw_h }
+        let j = i + 1u64
+        while j < n && (boxes[j].y0 - line_y0) <= line_h * 0.5 {
+            j += 1u64
+        }
+        if j - i > 1u64 {
+            // Insertion sort slice [i..j) by x0, then y0
+            let k = i + 1u64
+            while k < j {
+                let key = boxes[k]
+                let m = k
+                while m > i && (boxes[m - 1u64].x0 > key.x0 || (boxes[m - 1u64].x0 == key.x0 && boxes[m - 1u64].y0 > key.y0)) {
+                    boxes[m] = boxes[m - 1u64]
+                    m -= 1u64
+                }
+                boxes[m] = key
+                k += 1u64
+            }
+        }
+        i = j
+    }
+}
+
+/// Decodes a CTC recognition logit matrix `[T, C]` into word-level `RecognizedWord` entries.
+pub fn ctc_decode_words(
+    logits: [f32],
+    t_steps: u64,
+    num_classes: u64,
+    dict: [str],
+    bx: DetBox,
+    flip180: bool,
+    sx: f64,
+    sy: f64,
+    mut out: Vec<RecognizedWord>,
+) {
+    if t_steps == 0u64 || num_classes <= 1u64 || logits.len < t_steps * num_classes { return }
+    let cw = (bx.x1 - bx.x0).to_f64()
+    let ch = (bx.y1 - bx.y0).to_f64()
+    let prev_cls: u64 = 0u64
+    let word_buf = std.bytes.Bytes.new()
+    let word_t0: i64 = -1i64
+    let word_t1: i64 = -1i64
+    let t_f64 = t_steps.to_f64()
+
+    for t in 0..(t_steps + 1u64) {
+        let best_c: u64 = 0u64
+        if t < t_steps {
+            let base = t * num_classes
+            let best_v = logits[base]
+            for c in 1..num_classes {
+                if logits[base + c] > best_v {
+                    best_v = logits[base + c]
+                    best_c = c
+                }
+            }
+        }
+
+        let tok: Option<str> = .None
+        let is_space = false
+        if t < t_steps && best_c != 0u64 && best_c != prev_cls {
+            let di = best_c - 1u64
+            if di < dict.len {
+                let s = dict[di]
+                if s == " " {
+                    is_space = true
+                } else {
+                    tok = .Some(s.clone())
+                }
+            } else {
+                is_space = true
+            }
+        }
+        if t < t_steps { prev_cls = best_c }
+
+        if t == t_steps || is_space {
+            if !word_buf.is_empty() && word_t0 >= 0i64 {
+                let raw_word = try { word_buf.to_str()? } catch { _ => "" }
+                let trimmed = raw_word.trim()
+                if !trimmed.is_empty() {
+                    // CTC peaks mark character centers; pad by ~0.6 timesteps on each side
+                    // so short 1-3 character words cover their full glyph width.
+                    let tl = std.num.max<f64>(0.0, word_t0.to_f64() - 0.6)
+                    let tr = std.num.min<f64>(t_f64, (word_t1 + 1i64).to_f64() + 0.6)
+                    let wx0 = if flip180 { bx.x1.to_f64() - (tr / t_f64) * cw } else { bx.x0.to_f64() + (tl / t_f64) * cw }
+                    let wx1_raw = if flip180 { bx.x1.to_f64() - (tl / t_f64) * cw } else { bx.x0.to_f64() + (tr / t_f64) * cw }
+                    let wx1 = if wx1_raw <= wx0 { wx0 + 4.0 } else { wx1_raw }
+                    out.push(RecognizedWord {
+                        text: trimmed
+                        bounds: WordBounds {
+                            x: wx0 * sx
+                            y: bx.y0.to_f64() * sy
+                            width: (wx1 - wx0) * sx
+                            height: ch * sy
+                        }
+                    })
+                }
+            }
+            word_buf.clear()
+            word_t0 = -1i64
+            word_t1 = -1i64
+        } else if tok is .Some(ts) {
+            if !ts.is_empty() && word_buf.len() + ts.len() < 512u64 {
+                for b in std.bytes.of_str(ts).view_of() {
+                    let clean = if b == '\t' || b == '\r' || b == '\n' { ' ' } else { b }
+                    word_buf.push_byte(clean)
+                }
+                if word_t0 < 0i64 { word_t0 = t.to_i64() }
+                word_t1 = t.to_i64()
+            }
+        }
+    }
+}
+
+priv fn load_paddle_dict(dir: str) -> Vec<str> needs { std.sys.Fs } fails { OcrError } {
+    let dict_path = std.path.join(dir, "ppocrv5_latin_dict.txt")
+    let raw = try { std.sys.Fs.read_text(dict_path)? } catch {
+        _ => fail OcrError { message: "Failed to read PaddleOCR dictionary." }
+    }
+    raw.lines()
+}
+
+/// Runs local PaddleOCR (PP-OCRv5) with all preprocessing, DBNet BFS/unclip, reading-order sorting,
+/// and CTC decoding in pure Blood, calling a minimal ONNX Runtime C shim only for tensor inference.
 pub fn recognize_rgba_paddle(
     profile_dir: str,
     src: image.Image,
     orig_w: u32,
     orig_h: u32,
     adj: ImageAdjustments,
-) -> PageOcr needs { WinPlatform } fails { OcrError } {
+) -> PageOcr needs { WinPlatform, std.sys.Fs } fails { OcrError } {
     if src.w == 0u32 || src.h == 0u32 {
         fail OcrError { message: "Empty image for OCR." }
     }
     let dir = paddle_install_dir(profile_dir)
     let dir_b = std.bytes.of_str(dir)
-    let out: Vec<u8> = Vec.with_capacity<u8>(262_144u64)
-    for _ in 0..262_144u64 { out.push(0u8) }
-
-    let n = WinPlatform.paddle_ocr_rgba(dir_b.view_of(), src.pixels.view_of(), src.w, src.h, mut out.items.slice_mut(0u64, 262_144u64))
-    if n == -2i64 {
+    let init_rc = WinPlatform.ort_init(dir_b.view_of())
+    if init_rc == -2i32 {
         fail OcrError { message: "PaddleOCR is not installed yet. Click Download PaddleOCR to install it." }
     }
-    if n < 0i64 {
-        fail OcrError { message: "PaddleOCR failed (code ${n})." }
+    if init_rc != 0i32 {
+        fail OcrError { message: "PaddleOCR initialization failed (code ${init_rc})." }
     }
 
-    let words: Vec<RecognizedWord> = if n > 0i64 {
-        let slice = out.slice(0u64, n.to_u64())
-        let text = try { std.text.from_utf8(slice)? } catch {
-            std.Malformed { .. } => fail OcrError { message: "Invalid UTF-8 from PaddleOCR." }
+    let dict = load_paddle_dict(dir)?
+    let rgba = src.pixels.view_of()
+    let width = src.w
+    let height = src.h
+
+    // ── Stage 1: DBNet Text Detection ───────────────────────────────────────
+    let max_side: u32 = 1536u32
+    let longest = if width >= height { width } else { height }
+    let det_scale: f32 = if longest > max_side { max_side.to_f32() / longest.to_f32() } else { 1.0 }
+    let dw_raw = (((width.to_f32() * det_scale).to_u64() + 31u64) / 32u64) * 32u64
+    let dh_raw = (((height.to_f32() * det_scale).to_u64() + 31u64) / 32u64) * 32u64
+    let dw = std.num.max<u32>(32u32, dw_raw.to_u32())
+    let dh = std.num.max<u32>(32u32, dh_raw.to_u32())
+    let det_plane = dw.to_u64() * dh.to_u64()
+    let det_in_len = det_plane * 3u64
+
+    let det_in: Vec<f32> = Vec.with_capacity<f32>(det_in_len)
+    for _ in 0..det_in_len { det_in.push(0.0) }
+
+    // PP-OCRv5 det normalization (BGR order with ImageNet mean/std)
+    let sx_det = width.to_f32() / dw.to_f32()
+    let sy_det = height.to_f32() / dh.to_f32()
+    let dw64 = dw.to_u64()
+    let dh64 = dh.to_u64()
+    for y in 0..dh64 {
+        let fy = (y.to_f32() + 0.5) * sy_det - 0.5
+        for x in 0..dw64 {
+            let fx = (x.to_f32() + 0.5) * sx_det - 0.5
+            let (r, g, b) = sample_bilinear_rgb(rgba, width, height, fx, fy)
+            let idx = y * dw64 + x
+            det_in[idx] = (b / 255.0 - 0.406) / 0.225
+            det_in[det_plane + idx] = (g / 255.0 - 0.456) / 0.224
+            det_in[2u64 * det_plane + idx] = (r / 255.0 - 0.485) / 0.229
         }
-        parse_ocr_tsv(text, orig_w.to_f64() / src.w.to_f64(), orig_h.to_f64() / src.h.to_f64())
-    } else {
-        []
+    }
+
+    let prob_map: Vec<f32> = Vec.with_capacity<f32>(det_plane)
+    for _ in 0..det_plane { prob_map.push(0.0) }
+    let d0: i64 = 0i64
+    let d1: i64 = 0i64
+    let d2: i64 = 0i64
+    let det_n = WinPlatform.ort_run_f32(
+        0i32,
+        det_in.view_of(),
+        1i64,
+        3i64,
+        dh.to_i64(),
+        dw.to_i64(),
+        mut prob_map.items.slice_mut(0u64, det_plane),
+        mut d0,
+        mut d1,
+        mut d2,
+    )
+    if det_n <= 0i64 {
+        fail OcrError { message: "PaddleOCR detection failed (code ${det_n})." }
+    }
+
+    let boxes = det_extract_boxes(prob_map.view_of(), dw, dh, width, height)
+    sort_boxes_reading_order(mut boxes)
+
+    // ── Stage 2 & 3: Orientation + CTC Recognition per detected line ────────
+    let words: Vec<RecognizedWord> = []
+    let sx = orig_w.to_f64() / width.to_f64()
+    let sy = orig_h.to_f64() / height.to_f64()
+
+    let cls_h: u64 = 48u64
+    let cls_w: u64 = 192u64
+    let cls_plane = cls_h * cls_w
+    let cls_in: Vec<f32> = Vec.with_capacity<f32>(cls_plane * 3u64)
+    for _ in 0..(cls_plane * 3u64) { cls_in.push(0.0) }
+    let cls_out: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for _ in 0..16u64 { cls_out.push(0.0) }
+
+    let rec_in: Vec<f32> = []
+    let rec_out: Vec<f32> = []
+
+    for bi in 0..boxes.len() {
+        let bx = boxes[bi]
+        let cw = bx.x1 - bx.x0
+        let ch = bx.y1 - bx.y0
+        if cw < 4.0 || ch < 4.0 { continue }
+
+        // Stage 2: orientation classifier (48 x 192)
+        let flip180 = false
+        let used_w_raw = ceil_u32(48.0 * cw / ch).to_u64()
+        let used_w = std.num.clamp<u64>(used_w_raw, 1u64, cls_w)
+        for y in 0..cls_h {
+            let fy = bx.y0 + (y.to_f32() + 0.5) * (ch / 48.0)
+            for x in 0..cls_w {
+                let idx = y * cls_w + x
+                if x < used_w {
+                    let fx = bx.x0 + (x.to_f32() + 0.5) * (cw / used_w.to_f32())
+                    let (r, g, b) = sample_bilinear_rgb(rgba, width, height, fx, fy)
+                    cls_in[idx] = (b / 255.0 - 0.5) / 0.5
+                    cls_in[cls_plane + idx] = (g / 255.0 - 0.5) / 0.5
+                    cls_in[2u64 * cls_plane + idx] = (r / 255.0 - 0.5) / 0.5
+                } else {
+                    cls_in[idx] = 0.0
+                    cls_in[cls_plane + idx] = 0.0
+                    cls_in[2u64 * cls_plane + idx] = 0.0
+                }
+            }
+        }
+        let cd0: i64 = 0i64
+        let cd1: i64 = 0i64
+        let cd2: i64 = 0i64
+        let cls_n = WinPlatform.ort_run_f32(
+            1i32,
+            cls_in.view_of(),
+            1i64,
+            3i64,
+            48i64,
+            192i64,
+            mut cls_out.items.slice_mut(0u64, 16u64),
+            mut cd0,
+            mut cd1,
+            mut cd2,
+        )
+        if cls_n >= 2i64 && cls_out[1u64] > cls_out[0u64] && cls_out[1u64] > 0.9 {
+            flip180 = true
+        }
+
+        // Stage 3: CTC recognition (height = 48, dynamic width)
+        let rec_h: u64 = 48u64
+        let rec_w = std.num.clamp<u64>(ceil_u32(48.0 * cw / ch).to_u64(), 16u64, 2048u64)
+        let rec_plane = rec_h * rec_w
+        let rec_in_len = rec_plane * 3u64
+        rec_in.clear()
+        for _ in 0..rec_in_len { rec_in.push(0.0) }
+
+        for y in 0..rec_h {
+            let ty = if flip180 { (rec_h - 1u64 - y).to_f32() } else { y.to_f32() }
+            let fy = bx.y0 + (ty + 0.5) * (ch / 48.0)
+            for x in 0..rec_w {
+                let tx = if flip180 { (rec_w - 1u64 - x).to_f32() } else { x.to_f32() }
+                let fx = bx.x0 + (tx + 0.5) * (cw / rec_w.to_f32())
+                let (r, g, b) = sample_bilinear_rgb(rgba, width, height, fx, fy)
+                let idx = y * rec_w + x
+                rec_in[idx] = (b / 255.0 - 0.5) / 0.5
+                rec_in[rec_plane + idx] = (g / 255.0 - 0.5) / 0.5
+                rec_in[2u64 * rec_plane + idx] = (r / 255.0 - 0.5) / 0.5
+            }
+        }
+
+        let max_t = (rec_w / 4u64) + 16u64
+        let max_c = dict.len() + 64u64
+        let rec_out_cap = max_t * max_c
+        rec_out.clear()
+        for _ in 0..rec_out_cap { rec_out.push(0.0) }
+
+        let rd0: i64 = 0i64
+        let rd1: i64 = 0i64
+        let rd2: i64 = 0i64
+        let rec_n = WinPlatform.ort_run_f32(
+            2i32,
+            rec_in.view_of(),
+            1i64,
+            3i64,
+            48i64,
+            rec_w.to_i64(),
+            mut rec_out.items.slice_mut(0u64, rec_out_cap),
+            mut rd0,
+            mut rd1,
+            mut rd2,
+        )
+        if rec_n > 0i64 && rd1 > 0i64 && rd2 > 1i64 {
+            ctc_decode_words(rec_out.view_of(), rd1.to_u64(), rd2.to_u64(), dict.view_of(), bx, flip180, sx, sy, mut words)
+        }
     }
 
     PageOcr { backend: .Paddle, language: "latin", adjustments: adj, words: words }
