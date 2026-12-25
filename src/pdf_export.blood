@@ -156,9 +156,15 @@ pub struct PdfPageInput {
     pub words: Vec<RecognizedWord>
 }
 
+pub struct PdfMetadata {
+    pub title: str
+    pub creator: str
+    pub creation_date: str
+}
+
 /// Builds a complete PDF 1.4 document in memory with JPEG pages and optional invisible OCR text layer.
 /// Returns `(pdf_bytes, embedded_word_count)`.
-pub fn build_pdf_bytes(title: str, pages: [PdfPageInput], include_ocr: bool) -> (Vec<u8>, u64) fails { PdfExportError } {
+pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bool) -> (Vec<u8>, u64) fails { PdfExportError } {
     if pages.len == 0u64 {
         fail PdfExportError { message: "The document does not contain any pages yet." }
     }
@@ -207,8 +213,14 @@ pub fn build_pdf_bytes(title: str, pages: [PdfPageInput], include_ocr: bool) -> 
 
     // Obj 4: Info
     offsets[4u64] = out.len()
-    let safe_title = escape_pdf_literal(title)
-    out.push_str("4 0 obj\n<< /Creator (Scan Studio) /Title (${safe_title}) >>\nendobj\n")
+    let safe_title = escape_pdf_literal(meta.title)
+    let safe_creator = escape_pdf_literal(meta.creator)
+    if meta.creation_date.is_empty() {
+        out.push_str("4 0 obj\n<< /Creator (${safe_creator}) /Title (${safe_title}) >>\nendobj\n")
+    } else {
+        let safe_date = escape_pdf_literal(meta.creation_date)
+        out.push_str("4 0 obj\n<< /Creator (${safe_creator}) /Title (${safe_title}) /CreationDate (${safe_date}) >>\nendobj\n")
+    }
 
     let embedded_words: u64 = 0u64
 
@@ -306,11 +318,11 @@ priv fn pad10(n: u64) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "0000000000" }
 }
 
-pub fn save_pdf_file(path: str, title: str, pages: [PdfPageInput], include_ocr: bool, overwrite: bool) -> u64 needs { std.sys.Fs } fails { PdfExportError } {
+pub fn save_pdf_file(path: str, meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bool, overwrite: bool) -> u64 needs { std.sys.Fs } fails { PdfExportError } {
     if !overwrite && (std.sys.Fs.exists(path) ?? false) {
         fail PdfExportError { message: "file_exists: The target already exists." }
     }
-    let (bytes, word_count) = build_pdf_bytes(title, pages, include_ocr)?
+    let (bytes, word_count) = build_pdf_bytes(meta, pages, include_ocr)?
     if (try std.path.parent(path)) is .Ok(dir) {
         if !dir.is_empty() {
             let _ = try std.sys.Fs.make_dir_all(dir)

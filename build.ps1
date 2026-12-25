@@ -41,6 +41,10 @@ try {
         }
     }
 
+    $gitHash = (git rev-parse --short HEAD 2>$null)?.Trim()
+    if (-not $gitHash) { $gitHash = 'dev' }
+    Set-Content -Path '.\native\build_hash.h' -Value "#define SCAN_STUDIO_GIT_HASH `"$gitHash`"" -Encoding ascii
+
     & $blood check
     if ($LASTEXITCODE -ne 0) { throw 'Blood check failed.' }
     & $blood test

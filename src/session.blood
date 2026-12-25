@@ -317,7 +317,8 @@ pub fn session_export_pdf(
     }
 
     let page_count = inputs.len()
-    let save_res = try save_pdf_file(path, "Scan Studio", inputs.view_of(), include_ocr, overwrite)
+    let meta = build_pdf_metadata()
+    let save_res = try save_pdf_file(path, meta, inputs.view_of(), include_ocr, overwrite)
     match save_res {
         .Ok(words) => {
             std.sync.Shared.with_mutex(shared, { mut s =>

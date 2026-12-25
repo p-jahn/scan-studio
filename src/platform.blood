@@ -29,6 +29,16 @@ pub shareable extern service WinPlatform {
     fn bring_to_front() -> i32 = "scan_win_bring_to_front"
     fn exe_path(mut out: [u8]) -> i64 = "scan_win_exe_path"
     fn confirm(title: [u8], msg: [u8]) -> i32 = "scan_win_confirm"
+    fn git_hash(mut out: [u8]) -> i64 = "scan_win_git_hash"
+}
+
+pub fn app_commit_hash() -> str needs { WinPlatform } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0..64u64 { out.push(0u8) }
+    let n = WinPlatform.git_hash(mut out.items.slice_mut(0u64, 64u64))
+    if n <= 0i64 { return "dev" }
+    let slice = out.slice(0u64, n.to_u64())
+    try { std.text.from_utf8(slice)? } catch { _ => "dev" }
 }
 
 pub fn current_exe_path() -> str needs { WinPlatform } {
@@ -72,6 +82,37 @@ pub fn default_timestamp_pdf_name() -> str needs { std.sys.Clock } {
     let mi = pad2(dt.time.minute.to_u64())
     let s = pad2(dt.time.second.to_u64())
     "Scan-${y}-${mo}-${d}-${h}${mi}${s}.pdf"
+}
+
+pub fn build_pdf_metadata() -> PdfMetadata needs { std.sys.Clock, WinPlatform } {
+    let wall = std.sys.Clock.wall()
+    let (dt, tz): (std.time.DateTime, str) = match try std.sys.Clock.zone_offset(wall) {
+        .Ok(off_s) => {
+            let local_dt = std.time.at_offset(wall, off_s)
+            if off_s == 0i64 {
+                (local_dt, "Z")
+            } else {
+                let sign = if off_s < 0i64 { "-" } else { "+" }
+                let abs_s = if off_s < 0i64 { (-off_s).to_u64() } else { off_s.to_u64() }
+                let off_h = pad2(abs_s / 3600u64)
+                let off_m = pad2((abs_s % 3600u64) / 60u64)
+                (local_dt, "${sign}${off_h}'${off_m}'")
+            }
+        }
+        .Err(_) => (std.time.utc(wall), "Z")
+    }
+    let y = pad4(dt.date.year)
+    let mo = pad2(dt.date.month.to_u64())
+    let d = pad2(dt.date.day.to_u64())
+    let h = pad2(dt.time.hour.to_u64())
+    let mi = pad2(dt.time.minute.to_u64())
+    let s = pad2(dt.time.second.to_u64())
+    let hash = app_commit_hash()
+    PdfMetadata {
+        title: "scan ${y}-${mo}-${d} ${h}:${mi}:${s}"
+        creator: "Scan Studio @${hash}"
+        creation_date: "D:${y}${mo}${d}${h}${mi}${s}${tz}"
+    }
 }
 
 pub fn detect_dark_mode() -> bool needs { WinPlatform } {

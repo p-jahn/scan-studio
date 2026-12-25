@@ -831,3 +831,19 @@ int32_t scan_win_bring_to_front(void) { return 0; }
 int64_t scan_win_exe_path(uint8_t *a, size_t b) { (void)a;(void)b; return -1; }
 int32_t scan_win_confirm(const uint8_t *a, size_t b, const uint8_t *c, size_t d) { (void)a;(void)b;(void)c;(void)d; return 1; }
 #endif
+
+#if __has_include("build_hash.h")
+#include "build_hash.h"
+#endif
+#ifndef SCAN_STUDIO_GIT_HASH
+#define SCAN_STUDIO_GIT_HASH "dev"
+#endif
+
+int64_t scan_win_git_hash(uint8_t *out_buf, size_t out_cap) {
+    const char *h = SCAN_STUDIO_GIT_HASH;
+    size_t n = strlen(h);
+    if (!out_buf || out_cap == 0) return -1;
+    if (n > out_cap) n = out_cap;
+    memcpy(out_buf, h, n);
+    return (int64_t)n;
+}

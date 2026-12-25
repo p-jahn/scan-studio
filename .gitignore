@@ -5,3 +5,4 @@ dist/
 /fixtures/local/
 .agents/hooks.json
 .amp/plugins/entire.ts
+native/build_hash.h
