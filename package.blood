@@ -2,11 +2,12 @@ Package {
     name: "scan_studio"
     entry: "scan_studio.main"
     deps: [
-        Dep { name: "ui", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.app", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/ui/app" }, allow_ffi: true }
-        Dep { name: "http", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "image", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/image" } }
-        Dep { name: "xml", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/xml" } }
+        Dep { name: "ui", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/ui/app" }, allow_ffi: true }
+        Dep { name: "http", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/image" } }
+        Dep { name: "xml", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/xml" } }
+        Dep { name: "zip", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/zip" } }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -19,6 +20,7 @@ Package {
             c_sources: ["native/win_platform.c", "native/paddle_ocr.c"]
             include_dirs: ["native"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
             libs: ["user32", "advapi32", "comdlg32", "runtimeobject", "shell32"]
         }
     }

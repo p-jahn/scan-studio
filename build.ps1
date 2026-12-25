@@ -51,20 +51,6 @@ try {
     & $blood build scan_studio.main -o .\dist\ScanStudio\ScanStudio.exe
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
-    # Workaround for Blood #353: switch PE subsystem from CONSOLE (3) to WINDOWS GUI (2) so no cmd window spawns.
-    $editbin = if ($vc) { Join-Path $vc 'bin\Hostx64\x64\editbin.exe' } else { (Get-Command editbin.exe -ErrorAction SilentlyContinue)?.Source }
-    if ($editbin -and (Test-Path $editbin)) {
-        & $editbin /NOLOGO /SUBSYSTEM:WINDOWS .\dist\ScanStudio\ScanStudio.exe | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'editbin /SUBSYSTEM:WINDOWS failed.' }
-    } else {
-        $exePath = (Resolve-Path .\dist\ScanStudio\ScanStudio.exe).Path
-        $bytes = [System.IO.File]::ReadAllBytes($exePath)
-        $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
-        $bytes[$peOff + 24 + 68] = 2 # IMAGE_SUBSYSTEM_WINDOWS_GUI
-        $bytes[$peOff + 24 + 69] = 0
-        [System.IO.File]::WriteAllBytes($exePath, $bytes)
-    }
-
     Copy-Item .\assets\ScanStudio.ico .\dist\ScanStudio\ScanStudio.ico -Force
     Copy-Item .\LICENSE .\dist\ScanStudio\LICENSE -Force
     Copy-Item .\THIRD-PARTY-NOTICES.md .\dist\ScanStudio\THIRD-PARTY-NOTICES.md -Force

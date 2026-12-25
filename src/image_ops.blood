@@ -74,23 +74,14 @@ pub fn rotate_rgba(src: image.Image, degrees: u32) -> image.Image {
 }
 
 /// Patches hardware scanner JPEG quirks before calling `image.decode`:
-/// 1. Trailing `RSTm` (`FF D0..D7`) immediately before `EOI` (`FF D9`) emitted by HP eSCL scanners
-///    when `total_mcus % restart_interval == 0`.
-///    Workaround for https://github.com/anomalyco/blood/issues/2347 — remove this patch once
-///    upstream `pkg/image` accepts trailing `RSTm` markers before `EOI`.
-/// 2. `SOF0`/`SOF1`/`SOF2` with `height == 0` followed by a `DNL` (`FF DC`) marker after the scan.
+/// `SOF0`/`SOF1`/`SOF2` with `height == 0` followed by a `DNL` (`FF DC`) marker after the scan.
 pub fn patch_scanner_jpeg(jpeg: [u8]) -> Option<Vec<u8>> {
     let n = jpeg.len
     if n < 4u64 || jpeg[0u64] != 0xFFu8 || jpeg[1u64] != 0xD8u8 {
         return .None
     }
 
-    // Check 1: trailing RSTm (FF D0..D7) immediately before EOI (FF D9)
-    let strip_trailing_rst = n >= 6u64 &&
-        jpeg[n - 2u64] == 0xFFu8 && jpeg[n - 1u64] == 0xD9u8 &&
-        jpeg[n - 4u64] == 0xFFu8 && jpeg[n - 3u64] >= 0xD0u8 && jpeg[n - 3u64] <= 0xD7u8
-
-    // Check 2: SOF with height == 0 + DNL (FF DC) marker
+    // SOF with height == 0 + DNL (FF DC) marker
     let sof_h_off: Option<u64> = .None
     let dnl_hi: u8 = 0u8
     let dnl_lo: u8 = 0u8
@@ -141,25 +132,16 @@ pub fn patch_scanner_jpeg(jpeg: [u8]) -> Option<Vec<u8>> {
         }
     }
 
-    if !strip_trailing_rst && !found_dnl {
+    if !found_dnl {
         return .None
     }
 
-    let out_len = if strip_trailing_rst { n - 2u64 } else { n }
-    let out: Vec<u8> = Vec.with_capacity<u8>(out_len)
-    if strip_trailing_rst {
-        for b in jpeg[0u64..(n - 4u64)] { out.push(b) }
-        out.push(0xFFu8)
-        out.push(0xD9u8)
-    } else {
-        for b in jpeg { out.push(b) }
-    }
-    if found_dnl {
-        if sof_h_off is .Some(off) {
-            if off + 1u64 < out.len() {
-                out[off] = dnl_hi
-                out[off + 1u64] = dnl_lo
-            }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for b in jpeg { out.push(b) }
+    if sof_h_off is .Some(off) {
+        if off + 1u64 < out.len() {
+            out[off] = dnl_hi
+            out[off + 1u64] = dnl_lo
         }
     }
     .Some(out)

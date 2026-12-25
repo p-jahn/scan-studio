@@ -11,14 +11,6 @@ pub struct McpSettingsError {
     pub message: str
 }
 
-priv fn hex_char(n: u8) -> u8 {
-    if n < 10u8 { 48u8 + n } else { 55u8 + n }
-}
-
-priv fn is_hex_byte(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
 pub fn generate_bearer_token() -> str needs { std.sys.Random } fails { McpSettingsError } {
     let raw = try { std.sys.Random.bytes(32u64)? } catch {
         _ => fail McpSettingsError { message: "Failed to generate cryptographically secure MCP bearer token." }
@@ -26,14 +18,7 @@ pub fn generate_bearer_token() -> str needs { std.sys.Random } fails { McpSettin
     if raw.len() != 32u64 {
         fail McpSettingsError { message: "Failed to generate cryptographically secure MCP bearer token." }
     }
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for b in raw {
-        out.push_byte(hex_char(b / 16u8))
-        out.push_byte(hex_char(b % 16u8))
-    }
-    try { out.to_str()? } catch {
-        _ => fail McpSettingsError { message: "Failed to encode MCP bearer token." }
-    }
+    std.enc.hex_str_in(raw.view_of(), .Upper)
 }
 
 pub fn validate_mcp_settings(s: LocalMcpSettings) fails { McpSettingsError } {
@@ -44,7 +29,7 @@ pub fn validate_mcp_settings(s: LocalMcpSettings) fails { McpSettingsError } {
         fail McpSettingsError { message: "Local MCP bearer token must contain 64 hexadecimal characters." }
     }
     for i in 0..64u64 {
-        if !is_hex_byte(s.bearer_token.byte(i)) {
+        if !std.text.is_ascii_hexdigit(s.bearer_token.byte(i)) {
             fail McpSettingsError { message: "Local MCP bearer token must contain 64 hexadecimal characters." }
         }
     }

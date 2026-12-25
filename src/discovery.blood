@@ -11,23 +11,11 @@ priv struct MdnsHost {
     pub ip: str
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
-    }
-    true
-}
-
 priv fn ends_with_ignore_ascii_case(s: str, suffix: str) -> bool {
     if s.len() < suffix.len() { return false }
     let off = s.len() - suffix.len()
     for i in 0..suffix.len() {
-        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) { return false }
+        if std.text.ascii_lower(s.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) { return false }
     }
     true
 }
@@ -88,17 +76,13 @@ priv fn dns_read_name(pkt: [u8], offset: u64) -> Option<(str, u64)> {
     .None
 }
 
-priv fn u16_be(pkt: [u8], off: u64) -> u16 {
-    (pkt[off].to_u16() * 256u16) + pkt[off + 1u64].to_u16()
-}
-
 pub fn mdns_parse_packet(pkt: [u8], mut srvs: Vec<MdnsSrv>, mut hosts: Vec<MdnsHost>) {
     let plen = pkt.len
     if plen < 12u64 { return }
-    let qd = u16_be(pkt, 4u64).to_u64()
-    let an = u16_be(pkt, 6u64).to_u64()
-    let ns = u16_be(pkt, 8u64).to_u64()
-    let ar = u16_be(pkt, 10u64).to_u64()
+    let qd = std.bytes.load_u16_be(pkt, 4u64).to_u64()
+    let an = std.bytes.load_u16_be(pkt, 6u64).to_u64()
+    let ns = std.bytes.load_u16_be(pkt, 8u64).to_u64()
+    let ar = std.bytes.load_u16_be(pkt, 10u64).to_u64()
 
     let pos: u64 = 12u64
     for _ in 0..qd {
@@ -113,8 +97,8 @@ pub fn mdns_parse_packet(pkt: [u8], mut srvs: Vec<MdnsSrv>, mut hosts: Vec<MdnsH
         let .Some((rr_name, next_pos)) = dns_read_name(pkt, pos) else { break }
         pos = next_pos
         if pos + 10u64 > plen { break }
-        let rtype = u16_be(pkt, pos)
-        let rdlen = u16_be(pkt, pos + 8u64).to_u64()
+        let rtype = std.bytes.load_u16_be(pkt, pos)
+        let rdlen = std.bytes.load_u16_be(pkt, pos + 8u64).to_u64()
         pos += 10u64
         if pos + rdlen > plen { break }
 
@@ -122,11 +106,11 @@ pub fn mdns_parse_packet(pkt: [u8], mut srvs: Vec<MdnsSrv>, mut hosts: Vec<MdnsH
             let is_uscan = ends_with_ignore_ascii_case(rr_name, "_uscan._tcp.local")
             let is_uscans = ends_with_ignore_ascii_case(rr_name, "_uscans._tcp.local")
             if (is_uscan || is_uscans) && srvs.len() < 64u64 {
-                let port = u16_be(pkt, pos + 4u64)
+                let port = std.bytes.load_u16_be(pkt, pos + 4u64)
                 if dns_read_name(pkt, pos + 6u64) is .Some((target, _)) {
                     let dup = false
                     for k in 0..srvs.len() {
-                        if eq_ignore_ascii_case(srvs[k].target, target) && srvs[k].port == port && srvs[k].is_https == is_uscans {
+                        if std.text.eq_ignore_ascii_case(srvs[k].target, target) && srvs[k].port == port && srvs[k].is_https == is_uscans {
                             dup = true
                             break
                         }
@@ -140,7 +124,7 @@ pub fn mdns_parse_packet(pkt: [u8], mut srvs: Vec<MdnsSrv>, mut hosts: Vec<MdnsH
             let ip = "${pkt[pos]}.${pkt[pos + 1u64]}.${pkt[pos + 2u64]}.${pkt[pos + 3u64]}"
             let dup = false
             for k in 0..hosts.len() {
-                if eq_ignore_ascii_case(hosts[k].host, rr_name) && hosts[k].ip == ip {
+                if std.text.eq_ignore_ascii_case(hosts[k].host, rr_name) && hosts[k].ip == ip {
                     dup = true
                     break
                 }
@@ -157,7 +141,7 @@ pub fn mdns_resolve_urls(srvs: [MdnsSrv], hosts: [MdnsHost]) -> Vec<str> {
     let urls: Vec<str> = []
     for i in 0..srvs.len {
         for j in 0..hosts.len {
-            if eq_ignore_ascii_case(srvs[i].target, hosts[j].host) {
+            if std.text.eq_ignore_ascii_case(srvs[i].target, hosts[j].host) {
                 let scheme = if srvs[i].is_https { "https" } else { "http" }
                 let url = "${scheme}://${hosts[j].ip}:${srvs[i].port}/"
                 if !urls.contains(url) {

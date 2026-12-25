@@ -125,7 +125,7 @@ test "expected_scan_seconds returns timing for DeskJet 2700" {
     assert t2 is .None
 }
 
-test "jpeg patcher handles trailing RSTm before EOI (blood#2347)" {
+test "pkg/image directly decodes trailing RSTm before EOI (blood#2347)" {
     let base: Vec<u8> = [
         // SOI
         0xffu8, 0xd8u8,
@@ -153,6 +153,7 @@ test "jpeg patcher handles trailing RSTm before EOI (blood#2347)" {
         // Trailing RST0 + EOI
         0xffu8, 0xd0u8, 0xffu8, 0xd9u8,
     ]
+    assert patch_scanner_jpeg(base.view_of()) is .None
     let (img, ow, oh) = decode_jpeg_with_fallback(base.view_of(), 0u32)?
     assert ow == 8u32 && oh == 8u32 && img.w == 8u32 && img.h == 8u32
 }

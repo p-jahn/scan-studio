@@ -86,17 +86,11 @@ priv fn pdf_winansi_hex(s: str) -> str {
         } else {
             '?'
         }
-        let hi = b / 16u8
-        let lo = b % 16u8
-        out.push_byte(hex_nibble(hi))
-        out.push_byte(hex_nibble(lo))
+        out.push_byte(std.enc.hex_digit_upper((b / 16u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_upper((b % 16u8).to_u64()))
     }
     out.push_byte('>')
     try { out.to_str()? } catch { std.Malformed { .. } => "<>" }
-}
-
-priv fn hex_nibble(n: u8) -> u8 {
-    if n < 10u8 { 48u8 + n } else { 55u8 + n }
 }
 
 priv fn escape_pdf_literal(s: str) -> str {

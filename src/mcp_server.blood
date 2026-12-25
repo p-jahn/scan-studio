@@ -6,42 +6,6 @@ priv fn json_escape(s: str) -> str {
     try { out.to_str()? } catch { _ => "\"\"" }
 }
 
-priv fn base64_encode(data: [u8]) -> str {
-    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    let out = std.bytes.Bytes.with_capacity((data.len + 2u64) / 3u64 * 4u64)
-    let i: u64 = 0u64
-    let n = data.len
-    while i < n {
-        let b0 = data[i].to_u64()
-        let b1 = if i + 1u64 < n { data[i + 1u64].to_u64() } else { 0u64 }
-        let b2 = if i + 2u64 < n { data[i + 2u64].to_u64() } else { 0u64 }
-        let triple = (b0 * 65536u64) + (b1 * 256u64) + b2
-        out.push_byte(tbl.byte((triple / 262144u64) % 64u64))
-        out.push_byte(tbl.byte((triple / 4096u64) % 64u64))
-        if i + 1u64 < n {
-            out.push_byte(tbl.byte((triple / 64u64) % 64u64))
-        } else {
-            out.push_byte('=')
-        }
-        if i + 2u64 < n {
-            out.push_byte(tbl.byte(triple % 64u64))
-        } else {
-            out.push_byte('=')
-        }
-        i += 3u64
-    }
-    try { out.to_str()? } catch { _ => "" }
-}
-
-priv fn ct_str_eq(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    let diff: u8 = 0u8
-    for i in 0..a.len() {
-        diff = diff | (a.byte(i) ^ b.byte(i))
-    }
-    diff == 0u8
-}
-
 /// Validates a user-supplied PDF export path: must be a local absolute path ending in `.pdf`,
 /// with no `..` traversal segments, UNC (`\\...`), or Windows device prefixes (`\\.\...`).
 pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
@@ -53,9 +17,8 @@ pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
         fail PdfExportError { message: "invalid_path: UNC, device, and relative traversal paths are not allowed." }
     }
     let drive = p.byte(0u64)
-    let is_alpha = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
     let sep = p.byte(2u64)
-    if !is_alpha || p.byte(1u64) != ':' || (sep != '\\' && sep != '/') {
+    if !std.text.is_ascii_alpha(drive) || p.byte(1u64) != ':' || (sep != '\\' && sep != '/') {
         fail PdfExportError { message: "invalid_path: Supply an absolute local Windows path (e.g. C:\\scans\\doc.pdf)." }
     }
     let n = p.len()
@@ -199,7 +162,9 @@ pub fn handle_mcp_json_rpc(
         return .None
     }
     if method == "initialize" {
-        let res = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ScanStudio\",\"version\":\"0.2.0\"}}"
+        let req_ver = try { cur.field("params")?.field("protocolVersion")?.as_str()? } catch { _ => "" }
+        let neg_ver = if req_ver == "2025-06-18" || req_ver == "2025-03-26" { req_ver } else { "2025-11-25" }
+        let res = "{\"protocolVersion\":${json_escape(neg_ver)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ScanStudio\",\"version\":\"0.2.0\"}}"
         return .Some(rpc_ok(id_raw, res))
     }
     if method == "ping" {
@@ -409,7 +374,7 @@ priv fn dispatch_mcp_tool(
             })
             let .Some((img, rev, rot)) = img_res else { return tool_error("page_not_found") }
             let jpeg = try { image.jpeg_encode_420(img, 85u32)? } catch { _ => return tool_error("Failed to encode preview JPEG.") }
-            let b64 = base64_encode(jpeg.view_of())
+            let b64 = std.enc.base64_str(jpeg.view_of(), .Standard)
             let meta = "{\"documentId\":${json_escape(doc_id)},\"pageId\":${json_escape(page_id)},\"revision\":${rev},\"width\":${img.w},\"height\":${img.h},\"rotation\":${rot}}"
             "{\"isError\":false,\"structuredContent\":${meta},\"content\":[{\"type\":\"text\",\"text\":${json_escape(meta)}},{\"type\":\"image\",\"data\":\"${b64}\",\"mimeType\":\"image/jpeg\"}]}"
         }
@@ -659,7 +624,9 @@ pub fn check_mcp_http_auth(req: http.Request, port: u16, bearer_token: str) -> O
         }
     }
     let got_token = req.bearer() ?? ""
-    if !ct_str_eq(got_token, bearer_token) {
+    let got_bytes = std.bytes.of_str(got_token)
+    let exp_bytes = std.bytes.of_str(bearer_token)
+    if !std.crypto.ct_eq(got_bytes.view_of(), exp_bytes.view_of()) {
         return .Some(http.Response.text(401u16, "Unauthorized").with_header("WWW-Authenticate", "Bearer"))
     }
     .None
