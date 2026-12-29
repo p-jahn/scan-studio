@@ -62,6 +62,52 @@ int32_t scan_win_is_german(void) {
     return (PRIMARYLANGID(lang) == LANG_GERMAN) ? 1 : 0;
 }
 
+// ── UTF-8 to UTF-16 Conversion Helpers (bounds-checked before int cast) ─────
+
+static int utf8_to_wide_strict(const uint8_t *src, size_t src_len, wchar_t *dst, int dst_cap) {
+    if (!src || src_len == 0 || !dst || dst_cap <= 1) return 0;
+    if (src_len > 0x7FFFFFFFu) return -1;
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)src_len, dst, dst_cap - 1);
+    if (n <= 0) return -1;
+    dst[n] = L'\0';
+    return n;
+}
+
+static int utf8_to_wide_trunc(const uint8_t *src, size_t src_len, wchar_t *dst, int dst_cap) {
+    if (!src || src_len == 0 || !dst || dst_cap <= 1) return 0;
+    size_t max_bytes = (size_t)(dst_cap - 1) * 4u;
+    if (max_bytes > 0x7FFFFFFFu) max_bytes = 0x7FFFFFFFu;
+    size_t use_len = src_len < max_bytes ? src_len : max_bytes;
+    if (use_len < src_len) {
+        while (use_len > 0 && (src[use_len] & 0xC0u) == 0x80u) {
+            use_len--;
+        }
+        if (use_len == 0) return 0;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)use_len, dst, dst_cap - 1);
+    if (n > 0) {
+        dst[n] = L'\0';
+        return n;
+    }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        size_t cap_len = (size_t)(dst_cap - 1);
+        if (cap_len < use_len) {
+            use_len = cap_len;
+            while (use_len > 0 && (src[use_len] & 0xC0u) == 0x80u) {
+                use_len--;
+            }
+            if (use_len > 0) {
+                n = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)use_len, dst, dst_cap - 1);
+                if (n > 0) {
+                    dst[n] = L'\0';
+                    return n;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 // ── Single Instance & Reopen Event ──────────────────────────────────────────
 
 static HANDLE g_instance_mutex = NULL;
@@ -71,9 +117,8 @@ int32_t scan_win_single_instance(const uint8_t *name_utf8, size_t name_len) {
     if (!name_utf8 || name_len == 0 || name_len > 200) return 1;
     wchar_t wname[256];
     wchar_t wevent[280];
-    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)name_utf8, (int)name_len, wname, 240);
+    int n = utf8_to_wide_strict(name_utf8, name_len, wname, 241);
     if (n <= 0) return 1;
-    wname[n] = L'\0';
     _snwprintf(wevent, 279, L"%s-Open", wname);
     wevent[279] = L'\0';
 
@@ -112,16 +157,13 @@ int64_t scan_win_save_pdf_dialog(
     wtitle[0] = L'\0';
 
     if (default_name && default_name_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)default_name, (int)default_name_len, wfile, MAX_PATH * 2 - 1);
-        if (n > 0) wfile[n] = L'\0';
+        if (utf8_to_wide_strict(default_name, default_name_len, wfile, MAX_PATH * 2) < 0) return -1;
     }
     if (init_dir && init_dir_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)init_dir, (int)init_dir_len, wdir, MAX_PATH * 2 - 1);
-        if (n > 0) wdir[n] = L'\0';
+        if (utf8_to_wide_strict(init_dir, init_dir_len, wdir, MAX_PATH * 2) < 0) return -1;
     }
     if (title_utf8 && title_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)title_utf8, (int)title_len, wtitle, 255);
-        if (n > 0) wtitle[n] = L'\0';
+        if (utf8_to_wide_strict(title_utf8, title_len, wtitle, 256) < 0) return -1;
     }
 
     OPENFILENAMEW ofn;
@@ -145,7 +187,8 @@ int64_t scan_win_save_pdf_dialog(
     if (needed <= 1) return -1;
     size_t slen = (size_t)(needed - 1);
     if (!out_buf || slen > out_cap) return -1;
-    WideCharToMultiByte(CP_UTF8, 0, wfile, -1, (char *)out_buf, (int)out_cap, NULL, NULL);
+    int write_cap = out_cap > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)out_cap;
+    WideCharToMultiByte(CP_UTF8, 0, wfile, -1, (char *)out_buf, write_cap, NULL, NULL);
     return (int64_t)slen;
 }
 
@@ -268,6 +311,85 @@ static const GUID IID_ISoftwareBitmapFactory   = {0xC99FEB69,0x2D62,0x4D47,{0xA6
 static const GUID IID_IMemoryBuffer            = {0xFBC4DD2A,0x245B,0x11E4,{0xAF,0x98,0x68,0x94,0x23,0x26,0x0C,0xF8}};
 static const GUID IID_IMemoryBufferByteAccess  = {0x5B0D3235,0x4DBA,0x4D44,{0x86,0x5E,0x8F,0x1D,0x0E,0x4F,0xD0,0x4D}};
 static const GUID IID_IAsyncInfo               = {0x00000036,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+static const GUID IID_IUnknown_Local           = {0x00000000,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+static const GUID IID_IAgileObject_Local       = {0x94EA2B94,0xE9CC,0x49E0,{0xC0,0xFF,0xEE,0x64,0xCA,0x8F,0x5B,0x90}};
+static const GUID IID_OcrCompletedHandler      = {0x989C1371,0x444A,0x5E7E,{0xB1,0x97,0x9E,0xAF,0x9D,0x25,0x82,0x9A}};
+
+typedef struct OcrCompletedHandler_v {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG   (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *Invoke)(void *This, void *asyncInfo, WAsyncStatus asyncStatus);
+} OcrCompletedHandler_v;
+
+typedef struct {
+    const OcrCompletedHandler_v *vtbl;
+    volatile LONG ref_count;
+    HANDLE event;
+    volatile LONG status;
+} OcrCompletedHandler;
+
+static ULONG STDMETHODCALLTYPE ocr_handler_addref(void *This) {
+    OcrCompletedHandler *self = (OcrCompletedHandler *)This;
+    return (ULONG)InterlockedIncrement(&self->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE ocr_handler_release(void *This) {
+    OcrCompletedHandler *self = (OcrCompletedHandler *)This;
+    ULONG rc = (ULONG)InterlockedDecrement(&self->ref_count);
+    if (rc == 0) {
+        if (self->event) CloseHandle(self->event);
+        free(self);
+    }
+    return rc;
+}
+
+static int guid_eq(REFIID a, const GUID *b) {
+    return a && b && memcmp(a, b, sizeof(GUID)) == 0;
+}
+
+static HRESULT STDMETHODCALLTYPE ocr_handler_qi(void *This, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (guid_eq(riid, &IID_IUnknown_Local) ||
+        guid_eq(riid, &IID_IAgileObject_Local) ||
+        guid_eq(riid, &IID_OcrCompletedHandler)) {
+        *ppv = This;
+        ocr_handler_addref(This);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE ocr_handler_invoke(void *This, void *asyncInfo, WAsyncStatus asyncStatus) {
+    OcrCompletedHandler *self = (OcrCompletedHandler *)This;
+    (void)asyncInfo;
+    InterlockedExchange(&self->status, (LONG)asyncStatus);
+    if (self->event) SetEvent(self->event);
+    return S_OK;
+}
+
+static const OcrCompletedHandler_v g_ocr_handler_vtbl = {
+    ocr_handler_qi,
+    ocr_handler_addref,
+    ocr_handler_release,
+    ocr_handler_invoke
+};
+
+static OcrCompletedHandler *ocr_handler_create(void) {
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) return NULL;
+    OcrCompletedHandler *h = (OcrCompletedHandler *)calloc(1, sizeof(OcrCompletedHandler));
+    if (!h) {
+        CloseHandle(ev);
+        return NULL;
+    }
+    h->vtbl = &g_ocr_handler_vtbl;
+    h->ref_count = 1;
+    h->event = ev;
+    h->status = WAsync_Started;
+    return h;
+}
 
 #define COM_RELEASE(p) do { if (p) { ((*(IInspectable_v **)(p))->Release)(p); (p) = NULL; } } while (0)
 
@@ -282,7 +404,10 @@ int64_t scan_win_ocr_rgba(
     const uint8_t *lang_utf8, size_t lang_len,
     uint8_t *out_buf, size_t out_cap
 ) {
-    if (!rgba || rgba_len < (size_t)width * (size_t)height * 4 || width == 0 || height == 0 || !lang_utf8 || lang_len == 0) return -1;
+    if (!rgba || !lang_utf8 || lang_len == 0 || lang_len > 63) return -1;
+    if (width == 0 || height == 0 || width > 16384u || height > 16384u) return -1;
+    size_t needed_rgba = (size_t)width * (size_t)height * 4u;
+    if (rgba_len < needed_rgba) return -1;
 
     HRESULT init_hr = RoInitialize(RO_INIT_MULTITHREADED);
     int did_init = (init_hr == S_OK || init_hr == S_FALSE);
@@ -306,9 +431,8 @@ int64_t scan_win_ocr_rgba(
     HSTRING h_ocr_cls  = make_hstring(L"Windows.Media.Ocr.OcrEngine");
     HSTRING h_bmp_cls  = make_hstring(L"Windows.Graphics.Imaging.SoftwareBitmap");
     wchar_t wlang[64];
-    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)lang_utf8, (int)lang_len, wlang, 63);
+    int wl = utf8_to_wide_strict(lang_utf8, lang_len, wlang, 64);
     if (wl <= 0) goto cleanup;
-    wlang[wl] = L'\0';
     HSTRING h_lang_tag = make_hstring(wlang);
 
     if (FAILED(RoGetActivationFactory(h_lang_cls, &IID_ILanguageFactory, &lang_factory))) goto cleanup_h;
@@ -335,9 +459,8 @@ int64_t scan_win_ocr_rgba(
         BYTE *dst = NULL;
         UINT32 cap = 0;
         if (SUCCEEDED((*(IMemoryBufferByteAccess_v **)byte_access)->GetBuffer(byte_access, &dst, &cap))) {
-            size_t needed = (size_t)width * (size_t)height * 4;
-            if (dst && cap >= needed) {
-                memcpy(dst, rgba, needed);
+            if (dst && cap >= needed_rgba) {
+                memcpy(dst, rgba, needed_rgba);
                 copied_ok = 1;
             }
         }
@@ -352,12 +475,41 @@ int64_t scan_win_ocr_rgba(
     if (FAILED((*(IInspectable_v **)async_op)->QueryInterface(async_op, &IID_IAsyncInfo, &async_info))) goto cleanup_h;
 
     int completed = 0;
-    for (int iter = 0; iter < 6000; iter++) {
-        WAsyncStatus st = WAsync_Started;
-        if (FAILED((*(IAsyncInfo_v **)async_info)->get_Status(async_info, &st))) goto cleanup_h;
-        if (st == WAsync_Completed) { completed = 1; break; }
-        if (st == WAsync_Error || st == WAsync_Canceled) goto cleanup_h;
-        Sleep(5);
+    OcrCompletedHandler *handler = ocr_handler_create();
+    if (handler) {
+        HRESULT put_hr = (*(IAsyncOperation_v **)async_op)->put_Completed(async_op, handler);
+        if (SUCCEEDED(put_hr)) {
+            DWORD wr = WaitForSingleObject(handler->event, 30000);
+            if (wr == WAIT_OBJECT_0) {
+                LONG st = InterlockedCompareExchange(&handler->status, 0, 0);
+                if (st == WAsync_Completed) completed = 1;
+            }
+            handler->vtbl->Release(handler);
+            handler = NULL;
+        } else {
+            handler->vtbl->Release(handler);
+            handler = NULL;
+            // Fallback polling only if put_Completed failed.
+            ULONGLONG start_ms = GetTickCount64();
+            for (;;) {
+                WAsyncStatus st = WAsync_Started;
+                if (FAILED((*(IAsyncInfo_v **)async_info)->get_Status(async_info, &st))) goto cleanup_h;
+                if (st == WAsync_Completed) { completed = 1; break; }
+                if (st == WAsync_Error || st == WAsync_Canceled) goto cleanup_h;
+                if (GetTickCount64() - start_ms >= 30000ULL) break;
+                Sleep(1);
+            }
+        }
+    } else {
+        ULONGLONG start_ms = GetTickCount64();
+        for (;;) {
+            WAsyncStatus st = WAsync_Started;
+            if (FAILED((*(IAsyncInfo_v **)async_info)->get_Status(async_info, &st))) goto cleanup_h;
+            if (st == WAsync_Completed) { completed = 1; break; }
+            if (st == WAsync_Error || st == WAsync_Canceled) goto cleanup_h;
+            if (GetTickCount64() - start_ms >= 30000ULL) break;
+            Sleep(1);
+        }
     }
     if (!completed) {
         (*(IAsyncInfo_v **)async_info)->Cancel(async_info);
@@ -399,7 +551,7 @@ int64_t scan_win_ocr_rgba(
                             char row[640];
                             int rn = snprintf(row, sizeof(row), "%.1f\t%.1f\t%.1f\t%.1f\t%s\n",
                                 (double)r.X, (double)r.Y, (double)r.Width, (double)r.Height, utf8);
-                            if (rn > 0 && out_pos + (size_t)rn <= out_cap) {
+                            if (rn > 0 && (size_t)rn < sizeof(row) && out_pos + (size_t)rn <= out_cap) {
                                 memcpy(out_buf + out_pos, row, (size_t)rn);
                                 out_pos += (size_t)rn;
                             }
@@ -505,6 +657,34 @@ static BOOL CALLBACK find_main_win_cb(HWND hwnd, LPARAM lp) {
         return FALSE;
     }
     return TRUE;
+}
+
+static BOOL CALLBACK find_any_main_win_cb(HWND hwnd, LPARAM lp) {
+    FindWinCtx *ctx = (FindWinCtx *)lp;
+    if (hwnd == g_tray_hwnd) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == ctx->pid) {
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_OVERLAPPEDWINDOW) == 0) return TRUE;
+        ctx->hwnd = hwnd;
+        g_main_hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int32_t scan_win_wake_window(void) {
+    HWND hwnd = g_main_hwnd;
+    if (!hwnd || !IsWindow(hwnd)) {
+        FindWinCtx ctx = { GetCurrentProcessId(), NULL };
+        EnumWindows(find_any_main_win_cb, (LPARAM)&ctx);
+        hwnd = ctx.hwnd;
+    }
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    return 1;
 }
 
 int32_t scan_win_get_window_rect(int32_t *out_x, int32_t *out_y, int32_t *out_w, int32_t *out_h, int32_t *out_max) {
@@ -617,6 +797,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         UINT ev = LOWORD(lp);
         if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
             InterlockedExchange(&g_tray_action, 1);
+            scan_win_wake_window();
             return 0;
         }
         if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
@@ -633,8 +814,10 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyMenu(menu);
                 if (cmd == ID_TRAY_OPEN) {
                     InterlockedExchange(&g_tray_action, 1);
+                    scan_win_wake_window();
                 } else if (cmd == ID_TRAY_QUIT) {
                     InterlockedExchange(&g_tray_action, 2);
+                    scan_win_wake_window();
                 }
             }
             return 0;
@@ -687,6 +870,7 @@ static DWORD WINAPI tray_thread_main(LPVOID param) {
         }
         if (g_reopen_event && ((g_tray_stop_event && r == WAIT_OBJECT_0 + 1) || (!g_tray_stop_event && r == WAIT_OBJECT_0))) {
             InterlockedExchange(&g_tray_action, 1);
+            scan_win_wake_window();
             continue;
         }
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
@@ -710,12 +894,10 @@ int32_t scan_win_tray_init(
 ) {
     if (g_tray_thread) return 1;
     if (open_lbl && open_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)open_lbl, (int)open_len, g_tray_open_lbl, 127);
-        if (n > 0) g_tray_open_lbl[n] = L'\0';
+        (void)utf8_to_wide_trunc(open_lbl, open_len, g_tray_open_lbl, 128);
     }
     if (quit_lbl && quit_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)quit_lbl, (int)quit_len, g_tray_quit_lbl, 127);
-        if (n > 0) g_tray_quit_lbl[n] = L'\0';
+        (void)utf8_to_wide_trunc(quit_lbl, quit_len, g_tray_quit_lbl, 128);
     }
     g_tray_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_tray_thread = CreateThread(NULL, 0, tray_thread_main, NULL, 0, NULL);
@@ -750,6 +932,9 @@ int32_t scan_win_tray_destroy(void) {
 int32_t scan_win_bring_to_front(void) {
     FindWinCtx ctx = { GetCurrentProcessId(), NULL };
     EnumWindows(find_main_win_cb, (LPARAM)&ctx);
+    if (!ctx.hwnd) {
+        EnumWindows(find_any_main_win_cb, (LPARAM)&ctx);
+    }
     HWND hwnd = ctx.hwnd ? ctx.hwnd : g_main_hwnd;
     if (!hwnd || !IsWindow(hwnd)) return 0;
     if (IsIconic(hwnd)) {
@@ -770,7 +955,8 @@ int64_t scan_win_exe_path(uint8_t *out_buf, size_t out_cap) {
     if (needed <= 1) return -1;
     size_t slen = (size_t)(needed - 1);
     if (!out_buf || slen > out_cap) return -1;
-    WideCharToMultiByte(CP_UTF8, 0, exe_path, -1, (char *)out_buf, (int)out_cap, NULL, NULL);
+    int write_cap = out_cap > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)out_cap;
+    WideCharToMultiByte(CP_UTF8, 0, exe_path, -1, (char *)out_buf, write_cap, NULL, NULL);
     return (int64_t)slen;
 }
 
@@ -783,12 +969,10 @@ int32_t scan_win_confirm(
     wtitle[0] = L'\0';
     wmsg[0] = L'\0';
     if (title_utf8 && title_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)title_utf8, (int)title_len, wtitle, 255);
-        if (n > 0) wtitle[n] = L'\0';
+        (void)utf8_to_wide_trunc(title_utf8, title_len, wtitle, 256);
     }
     if (msg_utf8 && msg_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)msg_utf8, (int)msg_len, wmsg, 1023);
-        if (n > 0) wmsg[n] = L'\0';
+        (void)utf8_to_wide_trunc(msg_utf8, msg_len, wmsg, 1024);
     }
     FindWinCtx ctx = { GetCurrentProcessId(), NULL };
     EnumWindows(find_main_win_cb, (LPARAM)&ctx);
@@ -811,6 +995,7 @@ int64_t scan_win_ocr_rgba(const uint8_t *a, size_t al, uint32_t b, uint32_t c, c
 int32_t scan_win_apply_icon(void) { return 0; }
 int32_t scan_win_get_window_rect(int32_t *a, int32_t *b, int32_t *c, int32_t *d, int32_t *e) { (void)a;(void)b;(void)c;(void)d;(void)e; return 0; }
 int32_t scan_win_restore_window_rect(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) { (void)a;(void)b;(void)c;(void)d;(void)e; return 0; }
+int32_t scan_win_wake_window(void) { return 0; }
 int32_t scan_win_tray_init(const uint8_t *a, size_t b, const uint8_t *c, size_t d) { (void)a;(void)b;(void)c;(void)d; return 0; }
 int32_t scan_win_tray_poll(void) { return 0; }
 int32_t scan_win_tray_destroy(void) { return 0; }

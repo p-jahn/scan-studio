@@ -27,6 +27,7 @@ pub shareable extern service WinPlatform {
     fn tray_poll() -> i32 = "scan_win_tray_poll"
     fn tray_destroy() -> i32 = "scan_win_tray_destroy"
     fn bring_to_front() -> i32 = "scan_win_bring_to_front"
+    fn wake_window() -> i32 = "scan_win_wake_window"
     fn exe_path(mut out: [u8]) -> i64 = "scan_win_exe_path"
     fn confirm(title: [u8], msg: [u8]) -> i32 = "scan_win_confirm"
     fn git_hash(mut out: [u8]) -> i64 = "scan_win_git_hash"
@@ -36,8 +37,7 @@ pub shareable extern service WinPlatform {
 }
 
 pub fn app_commit_hash() -> str needs { WinPlatform } {
-    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
-    for _ in 0..64u64 { out.push(0u8) }
+    let out: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
     let n = WinPlatform.git_hash(mut out.items.slice_mut(0u64, 64u64))
     if n <= 0i64 { return "dev" }
     let slice = out.slice(0u64, n.to_u64())
@@ -45,8 +45,7 @@ pub fn app_commit_hash() -> str needs { WinPlatform } {
 }
 
 pub fn current_exe_path() -> str needs { WinPlatform } {
-    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
-    for _ in 0..4096u64 { out.push(0u8) }
+    let out: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let n = WinPlatform.exe_path(mut out.items.slice_mut(0u64, 4096u64))
     if n <= 0i64 { return "ScanStudio.exe" }
     let slice = out.slice(0u64, n.to_u64())
@@ -130,12 +129,62 @@ pub fn show_save_pdf_dialog(init_dir: str, default_name: str, title: str) -> Opt
     let dir_b = std.bytes.of_str(init_dir)
     let name_b = std.bytes.of_str(default_name)
     let title_b = std.bytes.of_str(title)
-    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
-    for _ in 0..4096u64 { out.push(0u8) }
+    let out: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let n = WinPlatform.save_pdf_dialog(dir_b.view_of(), name_b.view_of(), title_b.view_of(), mut out.items.slice_mut(0u64, 4096u64))
     if n <= 0i64 { return .None }
     let len = n.to_u64()
     let slice = out.slice(0u64, len)
     let s = try { std.text.from_utf8(slice)? } catch { std.Malformed { .. } => return .None }
     .Some(s)
+}
+
+pub fn atomic_write_bytes(path: str, data: Vec<u8>, overwrite: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !overwrite {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        match try std.sys.Fs.write_all(fd, data.view_of()) {
+            .Ok(_) => {
+                match try std.sys.Fs.close(move fd) {
+                    .Ok(_) => return
+                    .Err(err) => {
+                        let _ = try std.sys.Fs.remove(path)
+                        fail err
+                    }
+                }
+            }
+            .Err(err) => {
+                let _ = try std.sys.Fs.close(move fd)
+                let _ = try std.sys.Fs.remove(path)
+                fail err
+            }
+        }
+    }
+    let (pid, seq) = std.sys.Fs.temp_seed("tmp")
+    let tmp = "${path}.${pid}.${seq}.tmp"
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    match try std.sys.Fs.write_all(fd, data.view_of()) {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = try std.sys.Fs.close(move fd)
+            let _ = try std.sys.Fs.remove(tmp)
+            fail err
+        }
+    }
+    match try std.sys.Fs.close(move fd) {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(tmp)
+            fail err
+        }
+    }
+    match try std.sys.Fs.rename(tmp, path) {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove(tmp)
+            fail err
+        }
+    }
+}
+
+pub fn atomic_write_text(path: str, text: str, overwrite: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    atomic_write_bytes(path, std.bytes.of_str(text), overwrite)?
 }

@@ -6,15 +6,33 @@ priv fn json_escape(s: str) -> str {
     try { out.to_str()? } catch { _ => "\"\"" }
 }
 
-/// Validates a user-supplied PDF export path: must be a local absolute path ending in `.pdf`,
-/// with no `..` traversal segments, UNC (`\\...`), or Windows device prefixes (`\\.\...`).
-pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
+priv fn is_reserved_win32_device(stem: str) -> bool {
+    if stem.len() == 3u64 {
+        return std.text.eq_ignore_ascii_case(stem, "CON")
+            || std.text.eq_ignore_ascii_case(stem, "PRN")
+            || std.text.eq_ignore_ascii_case(stem, "AUX")
+            || std.text.eq_ignore_ascii_case(stem, "NUL")
+    }
+    if stem.len() == 4u64 {
+        let last = stem.byte(3u64)
+        if last >= '1' && last <= '9' {
+            let pfx = stem[0..3u64]
+            return std.text.eq_ignore_ascii_case(pfx, "COM") || std.text.eq_ignore_ascii_case(pfx, "LPT")
+        }
+    }
+    false
+}
+
+/// Validates and normalizes a user-supplied PDF export path: must be a local absolute Windows `.pdf` path
+/// with no UNC/device prefixes, no control or invalid Win32 characters, no NTFS ADS (`:`),
+/// no `.`/`..` traversal segments, no trailing space/dot segments, and no Windows reserved DOS device names.
+pub fn normalize_pdf_export_path(path: str) -> str fails { PdfExportError } {
     let p = path.trim()
     if p.len() < 7u64 {
         fail PdfExportError { message: "invalid_path: Supply an absolute local .pdf path." }
     }
-    if p.starts_with("\\\\") || p.starts_with("//") || p.contains("..") {
-        fail PdfExportError { message: "invalid_path: UNC, device, and relative traversal paths are not allowed." }
+    if p.starts_with("\\\\") || p.starts_with("//") {
+        fail PdfExportError { message: "invalid_path: UNC and device paths are not allowed." }
     }
     let drive = p.byte(0u64)
     let sep = p.byte(2u64)
@@ -22,6 +40,18 @@ pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
         fail PdfExportError { message: "invalid_path: Supply an absolute local Windows path (e.g. C:\\scans\\doc.pdf)." }
     }
     let n = p.len()
+    for i in 0..n {
+        let b = p.byte(i)
+        if b <= 0x1Fu8 || b == 0x7Fu8 {
+            fail PdfExportError { message: "invalid_path: Control characters are not allowed in export paths." }
+        }
+        if i >= 2u64 && b == ':' {
+            fail PdfExportError { message: "invalid_path: Alternate data streams and extra colons are not allowed." }
+        }
+        if b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            fail PdfExportError { message: "invalid_path: Export path contains invalid Windows filename characters." }
+        }
+    }
     let e0 = p.byte(n - 4u64)
     let e1 = p.byte(n - 3u64)
     let e2 = p.byte(n - 2u64)
@@ -30,6 +60,44 @@ pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
     if !is_pdf {
         fail PdfExportError { message: "invalid_path: Export path must end in .pdf." }
     }
+
+    let seg_start: u64 = 3u64
+    let i: u64 = 3u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { p.byte(i) == '\\' || p.byte(i) == '/' }
+        if is_sep {
+            let seg = p[seg_start..i]
+            if seg.is_empty() {
+                if at_end {
+                    fail PdfExportError { message: "invalid_path: Export path must end with a filename." }
+                }
+            } else {
+                if seg == "." || seg == ".." {
+                    fail PdfExportError { message: "invalid_path: Relative traversal segments are not allowed." }
+                }
+                let last_b = seg.byte(seg.len() - 1u64)
+                if last_b == ' ' || last_b == '.' {
+                    fail PdfExportError { message: "invalid_path: Path segments cannot end with a space or dot." }
+                }
+                let stem = match try seg.find(".") {
+                    .Ok(dot_i) => seg[0..dot_i]
+                    .Err(_) => seg
+                }
+                if is_reserved_win32_device(stem) {
+                    fail PdfExportError { message: "invalid_path: Reserved Windows device names are not allowed." }
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    p
+}
+
+/// Validates a user-supplied PDF export path.
+pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
+    let _ = normalize_pdf_export_path(path)?
 }
 
 priv fn rpc_ok(id_raw: str, result_json: str) -> str {
@@ -233,19 +301,88 @@ priv fn extract_rpc_id(raw_bytes: [u8]) -> str {
     "null"
 }
 
-priv fn extract_progress_token(raw_bytes: [u8]) -> Option<str> {
+priv fn classify_blocking_tool(raw_bytes: [u8]) -> Option<Option<str>> {
     let c = std.json.Cursor.new(raw_bytes)
     let method = try { c.field("method")?.as_str()? } catch { _ => return .None }
     if method != "tools/call" { return .None }
     let params = try { c.field("params")? } catch { _ => return .None }
     let name = try { params.field("name")?.as_str()? } catch { _ => return .None }
-    if name != "scan_start" && name != "ocr_run" && name != "pdf_export" { return .None }
-    let meta = try { params.field("_meta")? } catch { _ => return .None }
-    if (try meta.field("progressToken")) is .Ok(tok_c) {
-        if (try tok_c.as_i64()) is .Ok(n) { return .Some("${n}") }
-        if (try tok_c.as_str()) is .Ok(s) { return .Some(json_escape(s)) }
+    let is_blocking = if name == "scan_start" || name == "ocr_run" || name == "pdf_export" {
+        true
+    } else if name == "device_get_status" {
+        if (try params.field("arguments")) is .Ok(args_c) {
+            cursor_opt_bool(args_c, "refresh") ?? false
+        } else {
+            false
+        }
+    } else {
+        false
     }
-    .None
+    if !is_blocking { return .None }
+    let tok_opt: Option<str> = if (try params.field("_meta")) is .Ok(meta) {
+        if (try meta.field("progressToken")) is .Ok(tok_c) {
+            if (try tok_c.as_i64()) is .Ok(n) {
+                .Some("${n}")
+            } else if (try tok_c.as_str()) is .Ok(s) {
+                .Some(json_escape(s))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    .Some(tok_opt)
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn fmt_f4(v: f64) -> str {
+    let c = clamp01(v)
+    let scaled = (c * 10000.0 + 0.5).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    if frac == 0u64 {
+        "${whole}"
+    } else if frac < 10u64 {
+        "${whole}.000${frac}"
+    } else if frac < 100u64 {
+        "${whole}.00${frac}"
+    } else if frac < 1000u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn normalized_rotated_bounds(b: WordBounds, pw: u32, ph: u32, rot: u32) -> (f64, f64, f64, f64) {
+    if pw == 0u32 || ph == 0u32 { return (0.0, 0.0, 0.0, 0.0) }
+    let fw = pw.to_f64()
+    let fh = ph.to_f64()
+    let x0 = clamp01(b.x / fw)
+    let y0 = clamp01(b.y / fh)
+    let x1 = clamp01((b.x + b.width) / fw)
+    let y1 = clamp01((b.y + b.height) / fh)
+    let w = if x1 > x0 { x1 - x0 } else { 0.0 }
+    let h = if y1 > y0 { y1 - y0 } else { 0.0 }
+    match rot {
+        90u32 => (clamp01(1.0 - y1), x0, h, w)
+        180u32 => (clamp01(1.0 - x1), clamp01(1.0 - y1), w, h)
+        270u32 => (y0, clamp01(1.0 - x1), h, w)
+        _ => (x0, y0, w, h)
+    }
+}
+
+priv fn to_ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
 }
 
 /// Handles one MCP JSON-RPC 2.0 request against the shared `SessionState`.
@@ -301,6 +438,7 @@ priv fn dispatch_mcp_tool(
         "device_get_status" => {
             if cursor_opt_bool(args, "refresh") ?? false {
                 session_probe_device(shared, true)
+                let _ = WinPlatform.wake_window()
             }
             std.sync.Shared.with_mutex(shared, { s =>
                 let configured = if s.device is .Some(_) { "true" } else { "false" }
@@ -335,38 +473,49 @@ priv fn dispatch_mcp_tool(
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
             let discard = cursor_opt_bool(args, "discard") ?? false
-            std.sync.Shared.with_mutex(shared, { mut s =>
-                if s.doc.id != doc_id { return tool_error("document_not_found") }
-                if s.doc.revision != exp_rev { return tool_error("revision_conflict") }
+            let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
+                if s.doc.revision != exp_rev { return (tool_error("revision_conflict"), false) }
                 let r = try session_new_document(mut s, discard)
                 match r {
-                    .Ok(_) => tool_text_result(document_info_json(s), false)
-                    .Err(e) => tool_error(e.message)
+                    .Ok(_) => (tool_text_result(document_info_json(s), false), true)
+                    .Err(e) => (tool_error(e.message), false)
                 }
             })
+            if changed { let _ = WinPlatform.wake_window() }
+            out
         }
         "scan_start" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let req_id_opt = cursor_opt_str(args, "requestId")
-            let (doc_ok, cached_opt): (bool, Option<str>) = std.sync.Shared.with_mutex(shared, { s =>
-                if s.doc.id != doc_id { return (false, .None) }
-                if req_id_opt is .Some(rid) && !rid.is_empty() {
-                    for entry in s.scan_requests {
-                        if entry.request_id == rid {
-                            return (true, .Some(entry.result_json.clone()))
-                        }
-                    }
-                }
-                (true, .None)
-            })
-            if !doc_ok { return tool_error("document_not_found") }
-            if cached_opt is .Some(cached_json) {
-                return tool_text_result(cached_json, false)
+            if req_id_opt is .Some(rid) && rid.len() > 128u64 {
+                return tool_error("invalid_request_id: requestId must be at most 128 bytes.")
             }
             let preview = cursor_opt_bool(args, "preview") ?? false
             let dpi = (cursor_opt_u64(args, "dpi") ?? (if preview { 75u64 } else { 300u64 })).to_u32()
             let color_mode = cursor_opt_str(args, "colorMode") ?? "RGB24"
             let a4 = cursor_opt_bool(args, "a4") ?? true
+            let sig = "${doc_id}:${dpi}:${color_mode}:${a4}:${preview}"
+
+            let (doc_ok, conflict, cached_opt): (bool, bool, Option<str>) = std.sync.Shared.with_mutex(shared, { s =>
+                if s.doc.id != doc_id { return (false, false, .None) }
+                if req_id_opt is .Some(rid) && !rid.is_empty() {
+                    for entry in s.scan_requests {
+                        if entry.request_id == rid {
+                            if !entry.signature.is_empty() && entry.signature != sig {
+                                return (true, true, .None)
+                            }
+                            return (true, false, .Some(entry.result_json.clone()))
+                        }
+                    }
+                }
+                (true, false, .None)
+            })
+            if !doc_ok { return tool_error("document_not_found") }
+            if conflict { return tool_error("request_conflict: requestId already used with different scan settings.") }
+            if cached_opt is .Some(cached_json) {
+                return tool_text_result(cached_json, false)
+            }
             let r = try session_run_scan(shared, ScanSettings { dpi: dpi, color_mode: color_mode, a4: a4, preview: preview }, cancel)
             match r {
                 .Ok(page_id) => {
@@ -374,55 +523,77 @@ priv fn dispatch_mcp_tool(
                     let res_json = "{\"state\":\"completed\",\"result\":{\"documentId\":${json_escape(doc_id)},\"pageId\":${json_escape(page_id)},\"preview\":${prev_s}}}"
                     if req_id_opt is .Some(rid) && !rid.is_empty() {
                         std.sync.Shared.with_mutex(shared, { mut s =>
-                            s.scan_requests.push(ScanRequestCache { request_id: rid.clone(), result_json: res_json.clone() })
+                            if s.scan_requests.len() >= 128u64 {
+                                s.scan_requests.drop_front(1u64)
+                            }
+                            s.scan_requests.push(ScanRequestCache { request_id: rid.clone(), signature: sig.clone(), result_json: res_json.clone() })
                         })
                     }
+                    let _ = WinPlatform.wake_window()
                     tool_text_result(res_json, false)
                 }
-                .Err(e) => tool_error(e.message)
+                .Err(e) => {
+                    let _ = WinPlatform.wake_window()
+                    tool_error(e.message)
+                }
             }
         }
         "pages_delete" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
             let .Some(ids) = cursor_str_array(args, "pageIds") else { return tool_error("Missing pageIds.") }
-            std.sync.Shared.with_mutex(shared, { mut s =>
-                if s.busy { return tool_error("busy") }
-                if s.doc.id != doc_id { return tool_error("document_not_found") }
-                if s.doc.revision != exp_rev { return tool_error("revision_conflict") }
+            let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.busy { return (tool_error("busy"), false) }
+                if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
+                if s.doc.revision != exp_rev { return (tool_error("revision_conflict"), false) }
                 match try doc_remove_pages(mut s.doc, ids.view_of()) {
-                    .Ok(_) => tool_text_result(document_info_json(s), false)
-                    .Err(e) => tool_error(e.message)
+                    .Ok(_) => {
+                        session_bump_epoch(mut s)
+                        (tool_text_result(document_info_json(s), false), true)
+                    }
+                    .Err(e) => (tool_error(e.message), false)
                 }
             })
+            if changed { let _ = WinPlatform.wake_window() }
+            out
         }
         "pages_restore" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
             let .Some(ids) = cursor_str_array(args, "pageIds") else { return tool_error("Missing pageIds.") }
-            std.sync.Shared.with_mutex(shared, { mut s =>
-                if s.busy { return tool_error("busy") }
-                if s.doc.id != doc_id { return tool_error("document_not_found") }
-                if s.doc.revision != exp_rev { return tool_error("revision_conflict") }
+            let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.busy { return (tool_error("busy"), false) }
+                if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
+                if s.doc.revision != exp_rev { return (tool_error("revision_conflict"), false) }
                 match try doc_restore_pages(mut s.doc, ids.view_of()) {
-                    .Ok(_) => tool_text_result(document_info_json(s), false)
-                    .Err(e) => tool_error(e.message)
+                    .Ok(_) => {
+                        session_bump_epoch(mut s)
+                        (tool_text_result(document_info_json(s), false), true)
+                    }
+                    .Err(e) => (tool_error(e.message), false)
                 }
             })
+            if changed { let _ = WinPlatform.wake_window() }
+            out
         }
         "pages_reorder" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
             let .Some(ids) = cursor_str_array(args, "pageIds") else { return tool_error("Missing pageIds.") }
-            std.sync.Shared.with_mutex(shared, { mut s =>
-                if s.busy { return tool_error("busy") }
-                if s.doc.id != doc_id { return tool_error("document_not_found") }
-                if s.doc.revision != exp_rev { return tool_error("revision_conflict") }
+            let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.busy { return (tool_error("busy"), false) }
+                if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
+                if s.doc.revision != exp_rev { return (tool_error("revision_conflict"), false) }
                 match try doc_reorder_active(mut s.doc, ids.view_of()) {
-                    .Ok(_) => tool_text_result(document_info_json(s), false)
-                    .Err(e) => tool_error(e.message)
+                    .Ok(_) => {
+                        session_bump_epoch(mut s)
+                        (tool_text_result(document_info_json(s), false), true)
+                    }
+                    .Err(e) => (tool_error(e.message), false)
                 }
             })
+            if changed { let _ = WinPlatform.wake_window() }
+            out
         }
         "page_adjust" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
@@ -432,21 +603,21 @@ priv fn dispatch_mcp_tool(
             let con = cursor_opt_i64(args, "contrast")
             let sat = cursor_opt_i64(args, "saturation")
             let rot = cursor_opt_u64(args, "rotation")
-            std.sync.Shared.with_mutex(shared, { mut s =>
-                if s.busy { return tool_error("busy") }
-                if s.doc.id != doc_id { return tool_error("document_not_found") }
-                if s.doc.revision != exp_rev { return tool_error("revision_conflict") }
-                let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return tool_error("page_not_found") }
+            let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.busy { return (tool_error("busy"), false) }
+                if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
+                if s.doc.revision != exp_rev { return (tool_error("revision_conflict"), false) }
+                let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return (tool_error("page_not_found"), false) }
                 let cur = s.doc.pages[idx].adjustments
                 let nb = (bri ?? cur.brightness.to_i64()).to_i32()
                 let nc = (con ?? cur.contrast.to_i64()).to_i32()
                 let ns = (sat ?? cur.saturation.to_i64()).to_i32()
                 if nb < -100i32 || nb > 100i32 || nc < -100i32 || nc > 100i32 || ns < -100i32 || ns > 100i32 {
-                    return tool_error("invalid_adjustment: Corrections must be -100..100.")
+                    return (tool_error("invalid_adjustment: Corrections must be -100..100."), false)
                 }
                 if rot is .Some(r) {
                     if r != 0u64 && r != 90u64 && r != 180u64 && r != 270u64 {
-                        return tool_error("invalid_adjustment: rotation must be 0, 90, 180, or 270.")
+                        return (tool_error("invalid_adjustment: rotation must be 0, 90, 180, or 270."), false)
                     }
                     s.doc.pages[idx].rotation = r.to_u32()
                 }
@@ -456,8 +627,11 @@ priv fn dispatch_mcp_tool(
                     s.doc.pages[idx].ocr = .None
                 }
                 doc_touch(mut s.doc)
-                tool_text_result(document_info_json(s), false)
+                session_bump_epoch(mut s)
+                (tool_text_result(document_info_json(s), false), true)
             })
+            if changed { let _ = WinPlatform.wake_window() }
+            out
         }
         "page_get_preview" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
@@ -498,10 +672,10 @@ priv fn dispatch_mcp_tool(
                 }
                 .None => .None
             }
-            std.sync.Shared.with_mutex(shared, { mut s =>
-                if s.busy { return tool_error("busy") }
-                if s.doc.id != doc_id { return tool_error("document_not_found") }
-                if s.doc.revision != exp_rev { return tool_error("revision_conflict") }
+            let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.busy { return (tool_error("busy"), false) }
+                if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
+                if s.doc.revision != exp_rev { return (tool_error("revision_conflict"), false) }
                 if enabled_opt is .Some(en) {
                     s.doc.ocr_enabled = en
                 }
@@ -522,8 +696,11 @@ priv fn dispatch_mcp_tool(
                     }
                 }
                 doc_touch(mut s.doc)
-                tool_text_result(document_info_json(s), false)
+                session_bump_epoch(mut s)
+                (tool_text_result(document_info_json(s), false), true)
             })
+            if changed { let _ = WinPlatform.wake_window() }
+            out
         }
         "ocr_run" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
@@ -538,19 +715,34 @@ priv fn dispatch_mcp_tool(
                 s.scan_expected_secs = .None
                 s.progress_percent = .Some(5u32)
                 s.message = "Recognizing text ..."
+                session_bump_epoch(mut s)
+                std.sync.Shared.with_mutex(cancel, { mut f => f = false })
                 .Ok(ids)
             })
             let ids = match start_res {
                 .Ok(v) => v
                 .Err(msg) => return tool_error(msg)
             }
+            let _ = WinPlatform.wake_window()
             let total_words: u64 = 0u64
             let n_pages = ids.len()
             for i in 0..n_pages {
+                if std.sync.Shared.with_mutex(cancel, { f => f }) {
+                    std.sync.Shared.with_mutex(shared, { mut s =>
+                        s.busy = false
+                        s.busy_kind = ""
+                        s.progress_percent = .None
+                        s.message = t(s.lang, "Canceled")
+                        session_bump_epoch(mut s)
+                    })
+                    let _ = WinPlatform.wake_window()
+                    return tool_error("Operation canceled.")
+                }
                 let pid = ids[i].clone()
                 std.sync.Shared.with_mutex(shared, { mut s =>
                     s.progress_percent = .Some(((i * 100u64) / n_pages).to_u32())
                     s.message = "OCR · page ${i + 1u64} / ${n_pages} ..."
+                    session_bump_epoch(mut s)
                 })
                 match try session_run_ocr_page(shared, pid) {
                     .Ok(n) => total_words += n
@@ -560,7 +752,9 @@ priv fn dispatch_mcp_tool(
                             s.busy_kind = ""
                             s.progress_percent = .None
                             s.message = e.message.clone()
+                            session_bump_epoch(mut s)
                         })
+                        let _ = WinPlatform.wake_window()
                         return tool_error(e.message)
                     }
                 }
@@ -570,7 +764,9 @@ priv fn dispatch_mcp_tool(
                 s.busy_kind = ""
                 s.progress_percent = .None
                 s.message = "${total_words} word(s) recognized"
+                session_bump_epoch(mut s)
             })
+            let _ = WinPlatform.wake_window()
             tool_text_result("{\"state\":\"completed\",\"documentId\":${json_escape(doc_id)},\"wordCount\":${total_words}}", false)
         }
         "ocr_get_text" => {
@@ -583,9 +779,14 @@ priv fn dispatch_mcp_tool(
                     if p.removed { continue }
                     if p.ocr is .Some(o) {
                         let words_txt: Vec<str> = []
-                        for w in o.words { words_txt.push(w.text.clone()) }
+                        let words_json: Vec<str> = []
+                        for w in o.words {
+                            words_txt.push(w.text.clone())
+                            let (nx, ny, nw, nh) = normalized_rotated_bounds(w.bounds, p.pixel_width, p.pixel_height, p.rotation)
+                            words_json.push("{\"text\":${json_escape(w.text)},\"bounds\":{\"x\":${fmt_f4(nx)},\"y\":${fmt_f4(ny)},\"width\":${fmt_f4(nw)},\"height\":${fmt_f4(nh)}}}")
+                        }
                         let full_txt = std.text.join(words_txt, " ")
-                        pages_json.push("{\"pageId\":${json_escape(p.id)},\"number\":${p.number},\"text\":${json_escape(full_txt)},\"wordCount\":${o.words.len()}}")
+                        pages_json.push("{\"pageId\":${json_escape(p.id)},\"number\":${p.number},\"text\":${json_escape(full_txt)},\"wordCount\":${o.words.len()},\"words\":[${std.text.join(words_json, ",")}]}")
                     } else {
                         missing.push(json_escape(p.id))
                     }
@@ -596,18 +797,35 @@ priv fn dispatch_mcp_tool(
         "ocr_search" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(query) = cursor_opt_str(args, "query") else { return tool_error("Missing query.") }
-            if query.trim().is_empty() { return tool_error("invalid_search: Supply nonempty text.") }
+            let q_trim = query.trim()
+            if q_trim.is_empty() { return tool_error("invalid_search: Supply nonempty text.") }
+            let lower_q = to_ascii_lower_str(q_trim)
             std.sync.Shared.with_mutex(shared, { s =>
                 if s.doc.id != doc_id { return tool_error("document_not_found") }
                 let hits: Vec<str> = []
+                let max_hits: u64 = 50u64
                 for p in s.doc.pages {
+                    if hits.len() >= max_hits { break }
                     if p.removed { continue }
                     if p.ocr is .Some(o) {
                         let words_txt: Vec<str> = []
                         for w in o.words { words_txt.push(w.text.clone()) }
                         let full_txt = std.text.join(words_txt, " ")
-                        if full_txt.contains(query) {
-                            hits.push("{\"pageId\":${json_escape(p.id)},\"number\":${p.number},\"text\":${json_escape(full_txt)}}")
+                        let lower_txt = to_ascii_lower_str(full_txt)
+                        let search_pos: u64 = 0u64
+                        while hits.len() < max_hits && search_pos < lower_txt.len() {
+                            match try lower_txt.find_from(lower_q, search_pos) {
+                                .Ok(m_idx) => {
+                                    let raw_start = if m_idx > 80u64 { m_idx - 80u64 } else { 0u64 }
+                                    let raw_end = std.num.min<u64>(full_txt.len(), m_idx + lower_q.len() + 160u64)
+                                    let s_off = full_txt.floor_char_boundary(raw_start)
+                                    let e_off = full_txt.floor_char_boundary(raw_end)
+                                    let snippet = full_txt[s_off..e_off]
+                                    hits.push("{\"pageId\":${json_escape(p.id)},\"number\":${p.number},\"snippet\":${json_escape(snippet)},\"text\":${json_escape(snippet)}}")
+                                    search_pos = m_idx + lower_q.len()
+                                }
+                                .Err(_) => break
+                            }
                         }
                     }
                 }
@@ -623,16 +841,20 @@ priv fn dispatch_mcp_tool(
                 .Some((default_path, s.doc.ocr_enabled))
             })
             let .Some((def_path, def_ocr)) = info else { return tool_error("revision_conflict_or_not_found") }
-            let target = cursor_opt_str(args, "path") ?? def_path
-            if (try validate_pdf_export_path(target)) is .Err(e) {
-                return tool_error(e.message)
+            let raw_target = cursor_opt_str(args, "path") ?? def_path
+            let target = match try normalize_pdf_export_path(raw_target) {
+                .Ok(p) => p
+                .Err(e) => return tool_error(e.message)
             }
             let include_ocr = cursor_opt_bool(args, "includeOcr") ?? def_ocr
             let overwrite = cursor_opt_bool(args, "overwrite") ?? false
             if !overwrite && (std.sys.Fs.exists(target) ?? false) {
                 return tool_error("file_exists: Target PDF already exists; set overwrite=true to replace.")
             }
-            match try session_export_pdf(shared, target, include_ocr, overwrite) {
+            std.sync.Shared.with_mutex(cancel, { mut f => f = false })
+            let exp_res = try session_export_pdf(shared, target, include_ocr, overwrite, cancel)
+            let _ = WinPlatform.wake_window()
+            match exp_res {
                 .Ok((pages, words)) => {
                     let ocr_s = if include_ocr { "true" } else { "false" }
                     tool_text_result("{\"state\":\"completed\",\"path\":${json_escape(target)},\"pages\":${pages},\"ocrEnabled\":${ocr_s},\"embeddedWordCount\":${words}}", false)
@@ -641,6 +863,79 @@ priv fn dispatch_mcp_tool(
             }
         }
         _ => tool_error("Unknown tool: ${name}")
+    }
+}
+
+priv fn write_stdio_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+}
+
+priv fn process_stdio_line(url: str, bearer_token: str, mut line_buf: std.bytes.Bytes) needs { std.sys.Stdio, http.Client } {
+    let raw_line = try { line_buf.to_str()? } catch { _ => "" }
+    line_buf.clear()
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() { return }
+    let raw_b = std.bytes.of_str(trimmed)
+    let has_id = (try std.json.Cursor.new(raw_b.view_of()).field("id")).is_ok()
+    let id_raw = extract_rpc_id(raw_b.view_of())
+
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "application/json, text/event-stream")?
+            .with_bearer(bearer_token)?
+            .with_text_body(trimmed)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 300_000u64, total_ms: 360_000u64, idle_ms: 60_000u64 })
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Scan Studio MCP: failed to construct local HTTP bridge request.")
+            if has_id {
+                write_stdio_line(rpc_err(id_raw, -32000i64, "Scan Studio local MCP server is unreachable or rejected authorization."))
+            }
+            return
+        }
+    }
+
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            if resp.status == 204u16 { return }
+            if resp.status != 200u16 {
+                std.sys.Stdio.eprintln("Scan Studio MCP: local server returned HTTP ${resp.status}.")
+                if has_id {
+                    write_stdio_line(rpc_err(id_raw, -32000i64, "Scan Studio local MCP server is unreachable or rejected authorization."))
+                }
+                return
+            }
+            if !resp.body.is_empty() {
+                let ct = resp.header("Content-Type") ?? ""
+                if ct.contains("text/event-stream") {
+                    let body_str = try { resp.body.to_str()? } catch { _ => "" }
+                    for line in body_str.lines() {
+                        let tline = line.trim()
+                        if tline.starts_with("data:") {
+                            let payload = tline[5..tline.len()].trim()
+                            if !payload.is_empty() {
+                                write_stdio_line(payload)
+                            }
+                        }
+                    }
+                } else {
+                    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 1u64)
+                    out.push_bytes(resp.body.view_of())
+                    out.push_byte('\n')
+                    let _ = try std.sys.Stdio.write_out(out.view_of())
+                }
+            }
+        }
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Scan Studio MCP: local server is unreachable.")
+            if has_id {
+                write_stdio_line(rpc_err(id_raw, -32000i64, "Scan Studio local MCP server is unreachable or rejected authorization."))
+            }
+        }
     }
 }
 
@@ -658,79 +953,115 @@ pub fn run_mcp_stdio_bridge(profile_dir: str) -> u8 needs { std.sys.Fs, std.sys.
         return 1u8
     }
     let url = "http://127.0.0.1:${settings.port}/mcp"
+    let max_line_bytes: u64 = 1_048_576u64
     let buf = std.bytes.Bytes.new()
     let line_buf = std.bytes.Bytes.new()
+    let dropping_line = false
     loop {
         buf.clear()
         let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => break }
         if n == 0u64 { break }
         let chunk = buf.view_of()
-        for i in 0..chunk.len {
-            let b = chunk[i]
-            if b == '\n' {
-                let raw_line = try { line_buf.to_str()? } catch { _ => "" }
-                let trimmed = raw_line.trim()
-                line_buf.clear()
-                if trimmed.is_empty() { continue }
-                let req = try {
-                    http.ClientRequest.post(url)
-                        .with_header("Content-Type", "application/json")?
-                        .with_header("Accept", "application/json, text/event-stream")?
-                        .with_bearer(settings.bearer_token)?
-                        .with_text_body(trimmed)
-                        .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 300_000u64, total_ms: 360_000u64, idle_ms: 60_000u64 })
-                } catch { _ => continue }
-                if (try http.Client.execute(req)) is .Ok(resp) {
-                    if resp.status == 200u16 && !resp.body.is_empty() {
-                        let ct = resp.header("Content-Type") ?? ""
-                        if ct.contains("text/event-stream") {
-                            let body_str = try { resp.body.to_str()? } catch { _ => "" }
-                            for line in body_str.lines() {
-                                let tline = line.trim()
-                                if tline.starts_with("data:") {
-                                    let payload = tline[5..tline.len()].trim()
-                                    if !payload.is_empty() {
-                                        let out = std.text.into_bytes(move payload)
-                                        out.push_byte('\n')
-                                        let _ = try std.sys.Stdio.write_out(out.view_of())
-                                    }
-                                }
-                            }
+        let pos: u64 = 0u64
+        while pos < chunk.len {
+            let nl_opt: Option<u64> = .None
+            let j = pos
+            while j < chunk.len {
+                if chunk[j] == '\n' {
+                    nl_opt = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            match nl_opt {
+                .Some(nl) => {
+                    let seg = chunk[pos..nl]
+                    if dropping_line {
+                        dropping_line = false
+                        line_buf.clear()
+                        write_stdio_line(rpc_err("null", -32600i64, "Request too large"))
+                    } else if line_buf.len() + seg.len > max_line_bytes {
+                        line_buf.clear()
+                        write_stdio_line(rpc_err("null", -32600i64, "Request too large"))
+                    } else {
+                        line_buf.push_bytes(seg)
+                        process_stdio_line(url, settings.bearer_token, mut line_buf)
+                    }
+                    pos = nl + 1u64
+                }
+                .None => {
+                    let seg = chunk[pos..chunk.len]
+                    if !dropping_line {
+                        if line_buf.len() + seg.len > max_line_bytes {
+                            dropping_line = true
+                            line_buf.clear()
                         } else {
-                            let out = std.bytes.Bytes.new()
-                            out.push_bytes(resp.body.view_of())
-                            out.push_byte('\n')
-                            let _ = try std.sys.Stdio.write_out(out.view_of())
+                            line_buf.push_bytes(seg)
                         }
                     }
+                    pos = chunk.len
                 }
-            } else if b != '\r' {
-                line_buf.push_byte(b)
             }
         }
+    }
+    if dropping_line {
+        write_stdio_line(rpc_err("null", -32600i64, "Request too large"))
+    } else if !line_buf.is_empty() {
+        process_stdio_line(url, settings.bearer_token, mut line_buf)
     }
     0u8
 }
 
-/// Validates Host, Origin, and Bearer Authorization headers for the local MCP HTTP endpoint.
-pub fn check_mcp_http_auth(req: http.Request, port: u16, bearer_token: str) -> Option<http.Response> {
+/// Validates Host, Origin, and Bearer Authorization values for the local MCP HTTP endpoint.
+/// Returns `.Some(400)`, `.Some(403)`, or `.Some(401)` on failure, or `.None` when authorized.
+pub fn verify_mcp_http_headers(
+    host: Option<str>,
+    origin: Option<str>,
+    bearer: Option<str>,
+    port: u16,
+    bearer_token: str,
+) -> Option<u16> {
     let expected_host = "127.0.0.1:${port}"
-    let host = req.header("Host") ?? ""
-    if host != expected_host {
-        return .Some(http.Response.text(400u16, "Bad Host"))
+    let host_ok = if host is .Some(h) { h == expected_host } else { false }
+    if !host_ok {
+        return .Some(400u16)
     }
-    if req.header("Origin") is .Some(origin) {
-        if origin != "http://127.0.0.1:${port}" {
-            return .Some(http.Response.text(403u16, "Forbidden Origin"))
+    if origin is .Some(orig) {
+        if orig != "http://127.0.0.1:${port}" {
+            return .Some(403u16)
         }
     }
-    let got_token = req.bearer() ?? ""
+    if bearer_token.len() != 64u64 {
+        return .Some(401u16)
+    }
+    let .Some(got_token) = bearer else {
+        return .Some(401u16)
+    }
+    if got_token.is_empty() {
+        return .Some(401u16)
+    }
     let got_bytes = std.bytes.of_str(got_token)
     let exp_bytes = std.bytes.of_str(bearer_token)
-    if !std.crypto.ct_eq(got_bytes.view_of(), exp_bytes.view_of()) {
-        return .Some(http.Response.text(401u16, "Unauthorized").with_header("WWW-Authenticate", "Bearer"))
+    let h_got = std.crypto.Sha256.new()
+    h_got.update(got_bytes.view_of())
+    let got_digest = h_got.finish()
+    let h_exp = std.crypto.Sha256.new()
+    h_exp.update(exp_bytes.view_of())
+    let exp_digest = h_exp.finish()
+    if !std.crypto.ct_eq(got_digest, exp_digest) {
+        return .Some(401u16)
     }
     .None
+}
+
+/// Validates Host, Origin, and Bearer Authorization headers for the local MCP HTTP endpoint.
+pub fn check_mcp_http_auth(req: http.Request, port: u16, bearer_token: str) -> Option<http.Response> {
+    match verify_mcp_http_headers(req.header("Host"), req.header("Origin"), req.bearer(), port, bearer_token) {
+        .Some(400u16) => .Some(http.Response.text(400u16, "Bad Host"))
+        .Some(403u16) => .Some(http.Response.text(403u16, "Forbidden Origin"))
+        .Some(_) => .Some(http.Response.text(401u16, "Unauthorized").with_header("WWW-Authenticate", "Bearer"))
+        .None => .None
+    }
 }
 
 pub struct McpControl {
@@ -738,11 +1069,22 @@ pub struct McpControl {
     pub port: u16
     pub bearer_token: str
     pub shutdown: bool
+    pub reactor_waker: Option<std.sys.Waker> = .None
+}
+
+pub fn release_mcp_ctrl(move ctrl: std.sync.Shared<std.sync.Mutex<McpControl>>) {
+    std.sync.Shared.release_mutex_with(move ctrl, { move c =>
+        let McpControl { enabled: _, port: _, bearer_token: _, shutdown: _, reactor_waker } = move c
+        match move reactor_waker {
+            .Some(w) => w.release()
+            .None => {}
+        }
+    })
 }
 
 priv struct SseJobReq {
     pub conn_id: http.ConnId
-    pub progress_token: str
+    pub progress_token: Option<str>
     pub body: Vec<u8>
 }
 
@@ -769,7 +1111,10 @@ priv layer McpStreamApp(
         b.add(.Post, "/mcp", 1u32)?
     }
 
-    fn check_head(_req: http.Request) -> http.HeadVerdict {
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if check_mcp_http_auth(req, port, bearer_token) is .Some(err_resp) {
+            return http.HeadVerdict.Reply(err_resp)
+        }
         http.HeadVerdict.Proceed
     }
 
@@ -794,14 +1139,23 @@ priv layer McpStreamApp(
             return http.StreamAction.Respond
         }
         let body = req.body_bytes()
-        if extract_progress_token(body) is .Some(tok) {
+        if classify_blocking_tool(body) is .Some(tok_opt) {
             let body_copy: Vec<u8> = Vec.with_capacity<u8>(body.len)
             for b in body { body_copy.push(b) }
-            let now_ms = monotonic_ms()
-            std.sync.Shared.with_mutex(active_streams, { mut list =>
-                list.push(ActiveSseStream { conn_id: id, progress_token: tok.clone(), last_sent_ms: now_ms })
-            })
-            let _ = job_sink.try_send(SseJobReq { conn_id: id, progress_token: tok, body: body_copy })
+            let send_res = job_sink.try_send(SseJobReq { conn_id: id, progress_token: tok_opt.clone(), body: body_copy })
+            if send_res.is_err() {
+                let id_raw = extract_rpc_id(body)
+                let err_json = rpc_err(id_raw, -32000i64, "Server busy: too many queued requests")
+                let jb = std.bytes.of_str(err_json)
+                http.write_bytes_response(mut tx, 200u16, "application/json", jb.view_of(), date, close)
+                return http.StreamAction.Respond
+            }
+            if tok_opt is .Some(tok) {
+                let now_ms = monotonic_ms()
+                std.sync.Shared.with_mutex(active_streams, { mut list =>
+                    list.push(ActiveSseStream { conn_id: id, progress_token: tok, last_sent_ms: now_ms })
+                })
+            }
             http.SseWriter.begin(mut tx, 200u16, date).finish()
             return http.StreamAction.StartSse { config: http.SseConfig {} }
         }
@@ -817,7 +1171,18 @@ priv layer McpStreamApp(
         http.StreamAction.Respond
     }
 
-    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+    fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(active_streams, { mut list =>
+            let kept: Vec<ActiveSseStream> = []
+            for st in list {
+                if st.conn_id != id {
+                    kept.push(ActiveSseStream { conn_id: st.conn_id, progress_token: st.progress_token.clone(), last_sent_ms: st.last_sent_ms })
+                }
+            }
+            list = kept
+        })
+    }
+
     fn on_upgrade_detach(move detached: http.DetachedConn) {
         http.DetachedConn.close(move detached)
     }
@@ -834,39 +1199,77 @@ priv fn run_mcp_http_once(
     provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
         let job_ch = std.sync.Channel.new<SseJobReq>(16u64)
         let job_sink = job_ch.sink()
-        let done_ch = std.sync.Channel.new<SseJobDone>(16u64)
+        let done_ch = std.sync.Channel.new<SseJobDone>(0u64)
         let done_sink = done_ch.sink()
         let active_streams = std.sync.Shared.new_mutex<Vec<ActiveSseStream>>([])
 
-        scope {
-            let sse_worker = fork {
-                let sh_w = shared.share()
-                let ca_w = cancel.share()
-                defer std.sync.Shared.release_mutex(move sh_w)
-                defer std.sync.Shared.release_mutex(move ca_w)
-                provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
-                    loop {
-                        let req = try { job_ch.recv()? } catch { _ => break }
-                        let res = handle_mcp_json_rpc(sh_w, ca_w, req.body.view_of()) ?? "{}"
-                        let _ = done_sink.try_send(SseJobDone { conn_id: req.conn_id, json: res })
-                    }
+        provide { McpStreamApp(shared, cancel, port, bearer_token, job_sink, active_streams) } {
+            try {
+                let router = http.compile_stream_app()?
+                let listener = http.listen_on(http.LOOPBACK, port)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                std.sys.Net.set_nonblocking(listener, true)?
+                let lraw: i32 = listener.borrow().raw_fd()
+                let cfg = http.Config {
+                    max_body: 262_144u64
+                    read_progress_ms: 10_000u64
+                    linger_max_bytes: 65_536u64
                 }
-            }
+                let r = http.Reactor.open(cfg, lraw, 32u64)?
+                let t = http.SocketTransport { listener: lraw }
+                defer r.close_sockets(t)
+                let main_waker = r.waker()?
+                defer main_waker.release()
+                let already_stopped = std.sync.Shared.with_mutex(ctrl, { mut c =>
+                    let next_w: Option<std.sys.Waker> = .Some(main_waker.share())
+                    let old = std.mem.replace(mut c.reactor_waker, move next_w)
+                    match old {
+                        .Some(ow) => ow.release()
+                        .None => ()
+                    }
+                    c.shutdown || !c.enabled || c.port != port || c.bearer_token != bearer_token
+                })
+                defer {
+                    std.sync.Shared.with_mutex(ctrl, { mut c =>
+                        let none_w: Option<std.sys.Waker> = .None
+                        let old = std.mem.replace(mut c.reactor_waker, move none_w)
+                        match old {
+                            .Some(ow) => ow.release()
+                            .None => ()
+                        }
+                    })
+                }
+                if already_stopped {
+                    main_waker.wake()
+                }
 
-            provide { McpStreamApp(shared, cancel, port, bearer_token, job_sink, active_streams) } {
-                try {
-                    let router = http.compile_stream_app()?
-                    let listener = http.listen_on(http.LOOPBACK, port)?
-                    defer { std.sys.Net.close(move listener) ?? () }
-                    std.sys.Net.set_nonblocking(listener, true)?
-                    let lraw: i32 = listener.borrow().raw_fd()
-                    let r = http.Reactor.open(http.Config {}, lraw, 32u64)?
-                    let t = http.SocketTransport { listener: lraw }
-                    defer r.close_sockets(t)
+                scope {
+                    let sse_worker = fork {
+                        let sh_w = shared.share()
+                        let ca_w = cancel.share()
+                        let worker_waker = main_waker.share()
+                        defer std.sync.Shared.release_mutex(move sh_w)
+                        defer std.sync.Shared.release_mutex(move ca_w)
+                        defer worker_waker.release()
+                        provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+                            loop {
+                                let req = try { job_ch.recv()? } catch { _ => break }
+                                let res = handle_mcp_json_rpc(sh_w, ca_w, req.body.view_of()) ?? "{}"
+                                let _ = done_sink.send(SseJobDone { conn_id: req.conn_id, json: res })
+                                worker_waker.wake()
+                            }
+                        }
+                    }
+                    defer {
+                        std.sync.Sink.close(job_sink)
+                        let _ = std.tasks.Task.join_ok(move sse_worker)
+                    }
+
                     let date_cache = http.DateCache.new()
                     while !r.is_drained() {
                         let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
-                        r.wait_until(before_ms, .Some(150u64))?
+                        let has_progress_streams = std.sync.Shared.with_mutex(active_streams, { list => !list.is_empty() })
+                        r.wait_until(before_ms, if has_progress_streams { .Some(250u64) } else { .None })?
                         let cur = date_cache.now()
                         r.dispatch_stream_service_sockets(t, router, cur)?
 
@@ -928,11 +1331,8 @@ priv fn run_mcp_http_once(
                             }
                         }
                     }
-                } catch { _ => () }
-            }
-
-            std.sync.Sink.close(job_sink)
-            let _ = std.tasks.Task.join_ok(move sse_worker)
+                }
+            } catch { _ => () }
         }
 
         std.sync.Shared.release_mutex(move active_streams)
@@ -948,6 +1348,7 @@ pub fn run_mcp_server_loop(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
     ctrl: std.sync.Shared<std.sync.Mutex<McpControl>>,
+    wake_ch: std.sync.Channel<u8>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, WinPlatform } {
     loop {
         let (en, port, tok, sd): (bool, u16, str, bool) = std.sync.Shared.with_mutex(ctrl, { c =>
@@ -955,7 +1356,7 @@ pub fn run_mcp_server_loop(
         })
         if sd { break }
         if !en {
-            std.sys.Clock.sleep(std.time.millis(200i64))
+            if (try wake_ch.recv()).is_err() { break }
             continue
         }
         run_mcp_http_once(shared, cancel, port, tok, ctrl)

@@ -74,6 +74,18 @@ priv fn dns_read_name(pkt: [u8], offset: u64) -> Option<(str, u64)> {
     .None
 }
 
+/// Validates that an mDNS-discovered IPv4 address belongs to a private LAN (RFC 1918) or link-local (RFC 3927)
+/// range, excluding network/broadcast addresses and cloud metadata endpoints (169.254.169.254).
+pub fn is_valid_lan_scanner_ipv4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    if d == 0u8 || d == 255u8 { return false }
+    if a == 169u8 && b == 254u8 && c == 169u8 && d == 254u8 { return false }
+    if a == 10u8 { return true }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    if a == 192u8 && b == 168u8 { return true }
+    if a == 169u8 && b == 254u8 && c >= 1u8 && c <= 254u8 { return true }
+    false
+}
+
 pub fn mdns_parse_packet(pkt: [u8], mut srvs: Vec<MdnsSrv>, mut hosts: Vec<MdnsHost>) {
     let plen = pkt.len
     if plen < 12u64 { return }
@@ -105,26 +117,34 @@ pub fn mdns_parse_packet(pkt: [u8], mut srvs: Vec<MdnsSrv>, mut hosts: Vec<MdnsH
             let is_uscans = ends_with_ignore_ascii_case(rr_name, "_uscans._tcp.local")
             if (is_uscan || is_uscans) && srvs.len() < 64u64 {
                 let port = std.bytes.load_u16_be(pkt, pos + 4u64)
-                if dns_read_name(pkt, pos + 6u64) is .Some((target, _)) {
-                    let dup = for k in 0..srvs.len() {
-                        if std.text.eq_ignore_ascii_case(srvs[k].target, target) && srvs[k].port == port && srvs[k].is_https == is_uscans {
-                            break true
+                if port != 0u16 {
+                    if dns_read_name(pkt, pos + 6u64) is .Some((target, _)) {
+                        let dup = for k in 0..srvs.len() {
+                            if std.text.eq_ignore_ascii_case(srvs[k].target, target) && srvs[k].port == port && srvs[k].is_https == is_uscans {
+                                break true
+                            }
+                        } else { false }
+                        if !dup {
+                            srvs.push(MdnsSrv { target: target, port: port, is_https: is_uscans })
                         }
-                    } else { false }
-                    if !dup {
-                        srvs.push(MdnsSrv { target: target, port: port, is_https: is_uscans })
                     }
                 }
             }
         } else if rtype == 1u16 && rdlen == 4u64 && hosts.len() < 64u64 {
-            let ip = "${pkt[pos]}.${pkt[pos + 1u64]}.${pkt[pos + 2u64]}.${pkt[pos + 3u64]}"
-            let dup = for k in 0..hosts.len() {
-                if std.text.eq_ignore_ascii_case(hosts[k].host, rr_name) && hosts[k].ip == ip {
-                    break true
+            let a = pkt[pos]
+            let b = pkt[pos + 1u64]
+            let c = pkt[pos + 2u64]
+            let d = pkt[pos + 3u64]
+            if is_valid_lan_scanner_ipv4(a, b, c, d) {
+                let ip = "${a}.${b}.${c}.${d}"
+                let dup = for k in 0..hosts.len() {
+                    if std.text.eq_ignore_ascii_case(hosts[k].host, rr_name) && hosts[k].ip == ip {
+                        break true
+                    }
+                } else { false }
+                if !dup {
+                    hosts.push(MdnsHost { host: rr_name, ip: ip })
                 }
-            } else { false }
-            if !dup {
-                hosts.push(MdnsHost { host: rr_name, ip: ip })
             }
         }
         pos += rdlen
@@ -208,32 +228,56 @@ pub fn mdns_discover_urls(timeout_ms: u32) -> Vec<str> needs { std.sys.Net, std.
     mdns_resolve_urls(srvs.view_of(), hosts.view_of())
 }
 
-/// Discovers eSCL scanners on the local network via mDNS and verifies capabilities over HTTP/HTTPS.
+/// Discovers eSCL scanners on the local network via mDNS and verifies capabilities concurrently over HTTP/HTTPS.
 /// Deduplicates by UUID (preferring HTTPS) and sorts by display name.
 pub fn discover_printers(timeout_ms: u32) -> Vec<PrinterDevice> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client } {
     let urls = mdns_discover_urls(timeout_ms)
-    let found: Vec<PrinterDevice> = []
+    let valid_urls: Vec<str> = []
+    let reqs: Vec<http.ClientRequest> = []
     for url in urls {
-        let r = try get_capabilities(url, 2_000u64)
-        if r is .Ok(caps) {
-            let dev = PrinterDevice { name: caps.model, address: url.clone(), uuid: caps.uuid }
-            // Deduplicate by UUID (or address if UUID missing), preferring https://
-            let replaced = for i in 0..found.len() {
-                let same = if dev.uuid is .Some(u1) && found[i].uuid is .Some(u2) {
-                    u1 == u2
-                } else {
-                    found[i].address == dev.address
-                }
-                if same {
-                    if dev.address.starts_with("https://") && !found[i].address.starts_with("https://") {
-                        found[i] = dev.clone()
+        if (try normalize_address(url)) is .Ok(base) {
+            let cap_url = "${base}eSCL/ScannerCapabilities"
+            let req = http.ClientRequest.get(cap_url)
+                .with_timeout(http.ClientTimeout { connect_ms: 2_000u64, headers_ms: 2_000u64, total_ms: 2_000u64, idle_ms: 2_000u64 })
+                .with_max_response_bytes(4u64 * 1024u64 * 1024u64)
+            valid_urls.push(base)
+            reqs.push(req)
+        }
+    }
+    let found: Vec<PrinterDevice> = []
+    if !reqs.is_empty() {
+        let responses = http.Client.execute_all(reqs.view_of(), 8u64)
+        let idx: u64 = 0u64
+        for resp_res in responses {
+            if idx < valid_urls.len() {
+                if resp_res is .Ok(resp) {
+                    if resp.status >= 200u16 && resp.status < 300u16 {
+                        if (try resp.text()) is .Ok(body) {
+                            if (try parse_capabilities_xml(body)) is .Ok(caps) {
+                                let dev = PrinterDevice { name: caps.model, address: valid_urls[idx].clone(), uuid: caps.uuid }
+                                // Deduplicate by UUID (or address if UUID missing), preferring https://
+                                let replaced = for i in 0..found.len() {
+                                    let same = if dev.uuid is .Some(u1) && found[i].uuid is .Some(u2) {
+                                        u1 == u2
+                                    } else {
+                                        found[i].address == dev.address
+                                    }
+                                    if same {
+                                        if dev.address.starts_with("https://") && !found[i].address.starts_with("https://") {
+                                            found[i] = dev.clone()
+                                        }
+                                        break true
+                                    }
+                                } else { false }
+                                if !replaced {
+                                    found.push(dev)
+                                }
+                            }
+                        }
                     }
-                    break true
                 }
-            } else { false }
-            if !replaced {
-                found.push(dev)
             }
+            idx += 1u64
         }
     }
     found.sort_by({ a, b =>

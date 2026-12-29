@@ -46,12 +46,30 @@ priv fn fmt_f2(v: f64) -> str {
     }
 }
 
-/// Encodes UTF-8 text into a PDF WinAnsi hex string `<...>` so German umlauts (äöüßÄÖÜ) and ASCII work cleanly.
-priv fn pdf_winansi_hex(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('<')
+priv fn push_f2(mut b: std.bytes.Bytes, v: f64) {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if neg && scaled > 0u64 {
+        b.push_byte('-')
+    }
+    b.push_u64(whole)
+    if frac > 0u64 {
+        b.push_byte('.')
+        if frac < 10u64 {
+            b.push_byte('0')
+        }
+        b.push_u64(frac)
+    }
+}
+
+/// Writes UTF-8 text as a PDF WinAnsi hex string `<...>` directly into `b` with zero allocations.
+priv fn push_pdf_winansi_hex(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('<')
     for cp in s.chars() {
-        let b: u8 = if cp >= 32u32 && cp <= 126u32 {
+        let ch: u8 = if cp >= 32u32 && cp <= 126u32 {
             cp.to_u8()
         } else if cp >= 160u32 && cp <= 255u32 {
             cp.to_u8()
@@ -86,11 +104,10 @@ priv fn pdf_winansi_hex(s: str) -> str {
         } else {
             '?'
         }
-        out.push_byte(std.enc.hex_digit_upper((b / 16u8).to_u64()))
-        out.push_byte(std.enc.hex_digit_upper((b % 16u8).to_u64()))
+        b.push_byte(std.enc.hex_digit_upper((ch / 16u8).to_u64()))
+        b.push_byte(std.enc.hex_digit_upper((ch % 16u8).to_u64()))
     }
-    out.push_byte('>')
-    try { out.to_str()? } catch { std.Malformed { .. } => "<>" }
+    b.push_byte('>')
 }
 
 priv fn escape_pdf_literal(s: str) -> str {
@@ -169,9 +186,17 @@ pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bo
         fail PdfExportError { message: "The document does not contain any pages yet." }
     }
 
-    let out = std.bytes.Bytes.new()
-    let offsets: Vec<u64> = []
-    offsets.push(0u64) // obj 0 (free)
+    let n = pages.len
+    let est_cap: u64 = 1024u64 + n * 2048u64
+    for i in 0..n {
+        est_cap += pages[i].jpeg.len()
+        if include_ocr {
+            est_cap += pages[i].words.len() * 88u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(est_cap)
+    let total_objs = 4u64 + n * 3u64
+    let offsets = Vec.filled<u64>(total_objs + 1u64, 0u64)
 
     out.push_str("%PDF-1.4\n%")
     out.push_byte(0xe2u8)
@@ -190,9 +215,6 @@ pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bo
     //   base + 0: Page
     //   base + 1: Image XObject (/DCTDecode)
     //   base + 2: Content Stream
-    let n = pages.len
-    let total_objs = 4u64 + n * 3u64
-    for _ in 0..total_objs { offsets.push(0u64) }
 
     // Obj 1: Catalog
     offsets[1u64] = out.len()
@@ -250,7 +272,7 @@ pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bo
         out.push_str("\nendstream\nendobj\n")
 
         // Build content stream
-        let cs_buf = std.bytes.Bytes.new()
+        let cs_buf = std.bytes.Bytes.with_capacity(256u64 + p.words.len() * 88u64)
         cs_buf.push_str("q\n")
         // Rotate clockwise in PDF bottom-left coordinate system
         match p.rotation {
@@ -282,8 +304,17 @@ pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bo
                 let est_w = helvetica_width_em(txt) * font_sz
                 let tz = if est_w > 0.1 { (bw_pt / est_w) * 100.0 } else { 100.0 }
                 let clamped_tz = std.num.clamp<f64>(tz, 20.0, 500.0)
-                let hex = pdf_winansi_hex(txt)
-                cs_buf.push_str("BT 3 Tr /F1 ${fmt_f2(font_sz)} Tf ${fmt_f2(clamped_tz)} Tz 1 0 0 1 ${fmt_f2(x_pt)} ${fmt_f2(y_pt)} Tm ${hex} Tj ET\n")
+                cs_buf.push_str("BT 3 Tr /F1 ")
+                push_f2(mut cs_buf, font_sz)
+                cs_buf.push_str(" Tf ")
+                push_f2(mut cs_buf, clamped_tz)
+                cs_buf.push_str(" Tz 1 0 0 1 ")
+                push_f2(mut cs_buf, x_pt)
+                cs_buf.push_byte(' ')
+                push_f2(mut cs_buf, y_pt)
+                cs_buf.push_str(" Tm ")
+                push_pdf_winansi_hex(mut cs_buf, txt)
+                cs_buf.push_str(" Tj ET\n")
                 embedded_words += 1u64
             }
         }
@@ -319,17 +350,19 @@ priv fn pad10(n: u64) -> str {
 }
 
 pub fn save_pdf_file(path: str, meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bool, overwrite: bool) -> u64 needs { std.sys.Fs } fails { PdfExportError } {
-    if !overwrite && (std.sys.Fs.exists(path) ?? false) {
-        fail PdfExportError { message: "file_exists: The target already exists." }
-    }
-    let (bytes, word_count) = build_pdf_bytes(meta, pages, include_ocr)?
     if (try std.path.parent(path)) is .Ok(dir) {
         if !dir.is_empty() {
             let _ = try std.sys.Fs.make_dir_all(dir)
         }
     }
-    try { std.sys.Fs.write(path, bytes)? } catch {
-        std.sys.IoError { .. } => fail PdfExportError { message: "Failed to write PDF file: ${path}" }
+    let (bytes, word_count) = build_pdf_bytes(meta, pages, include_ocr)?
+    try { atomic_write_bytes(path, bytes, overwrite)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !overwrite && (kind is .Exists) {
+                fail PdfExportError { message: "file_exists: The target already exists." }
+            }
+            fail PdfExportError { message: "Failed to write PDF file: ${path}" }
+        }
     }
     word_count
 }

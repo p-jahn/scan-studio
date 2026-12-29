@@ -2,6 +2,7 @@ namespace scan_studio
 
 pub struct ScanRequestCache {
     pub request_id: str
+    pub signature: str = ""
     pub result_json: str
 }
 
@@ -24,6 +25,11 @@ pub struct SessionState {
     pub scan_requests: Vec<ScanRequestCache> = []
     pub next_page_seq: u64 = 1u64
     pub next_doc_seq: u64 = 2u64
+    pub ui_epoch: u64 = 1u64
+}
+
+pub fn session_bump_epoch(mut s: SessionState) {
+    s.ui_epoch += 1u64
 }
 
 pub fn session_new(profile_dir: str, export_dir: str, lang: Lang) -> SessionState needs { std.sys.Fs } {
@@ -57,6 +63,7 @@ pub fn session_new_document(mut s: SessionState, discard: bool) fails { DocError
     s.quick_preview = .None
     s.scan_requests.clear()
     s.message = t(s.lang, "NewDocumentHint")
+    session_bump_epoch(mut s)
 }
 
 pub fn session_default_ocr_lang(lang: Lang) -> str {
@@ -106,6 +113,7 @@ pub fn session_probe_device(
                         s.capabilities = .None
                         s.status = .None
                         s.connection_error = "The device at this address is not the saved device."
+                        session_bump_epoch(mut s)
                     }
                 })
                 return
@@ -126,6 +134,7 @@ pub fn session_probe_device(
                 s.device = .Some(updated_dev.clone())
                 s.connection_error = ""
                 if st is .Some(ds) { s.status = .Some(ds) }
+                session_bump_epoch(mut s)
                 if changed { .Some(s.profile_dir.clone()) } else { .None }
             })
             if profile_to_save is .Some(dir) {
@@ -138,6 +147,7 @@ pub fn session_probe_device(
                     s.capabilities = .None
                     s.status = .None
                     s.connection_error = err.message.clone()
+                    session_bump_epoch(mut s)
                 }
             })
         }
@@ -160,6 +170,7 @@ pub fn session_run_scan(
         s.scan_started_ms = monotonic_ms()
         s.scan_expected_secs = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings.dpi, settings.color_mode, settings.a4, settings.preview)
         s.message = if settings.preview { t(s.lang, "ScanningPreview") } else { "Scanning page at ${settings.dpi} DPI ..." }
+        session_bump_epoch(mut s)
         std.sync.Shared.with_mutex(cancel, { mut f => f = false })
         .Ok((dev.address.clone(), caps.clone(), s.lang))
     })
@@ -175,6 +186,7 @@ pub fn session_run_scan(
                         s.busy_kind = ""
                         s.progress_percent = .None
                         s.message = "Failed to decode scanned JPEG."
+                        session_bump_epoch(mut s)
                     })
                     fail ScanError { message: "Failed to decode scanned JPEG." }
                 }
@@ -192,6 +204,7 @@ pub fn session_run_scan(
                 s.busy = false
                 s.busy_kind = ""
                 s.progress_percent = .Some(100u32)
+                session_bump_epoch(mut s)
             })
             pid
         }
@@ -202,10 +215,17 @@ pub fn session_run_scan(
                 s.busy_kind = ""
                 s.progress_percent = .None
                 s.message = if was_canceled { t(s.lang, "Canceled") } else { err.message.clone() }
+                session_bump_epoch(mut s)
             })
             fail err
         }
     }
+}
+
+priv enum OcrPageSnap {
+    Missing
+    Cached(u64)
+    Work(str, Vec<u8>, ImageAdjustments, OcrBackend, str)
 }
 
 /// Runs OCR (Windows native WinRT COM or on-demand PaddleOCR) on a single active page in SessionState.
@@ -213,15 +233,23 @@ pub fn session_run_ocr_page(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     page_id: str,
 ) -> u64 needs { WinPlatform, std.sys.Fs } fails { OcrError } {
-    let snap: Option<(str, Vec<u8>, ImageAdjustments, OcrBackend, str)> = std.sync.Shared.with_mutex(shared, { s =>
-        let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return .None }
+    let snap: OcrPageSnap = std.sync.Shared.with_mutex(shared, { s =>
+        let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return .Missing }
         let p = s.doc.pages[idx]
-        .Some((s.profile_dir.clone(), p.jpeg.clone(), p.adjustments, p.ocr_backend, p.ocr_language.clone()))
+        if p.ocr is .Some(existing) {
+            if existing.adjustments == p.adjustments && existing.backend == p.ocr_backend && existing.language == p.ocr_language {
+                return .Cached(existing.words.len())
+            }
+        }
+        .Work(s.profile_dir.clone(), p.jpeg.clone(), p.adjustments, p.ocr_backend, p.ocr_language.clone())
     })
-    let .Some((profile_dir, jpeg, adj, backend, ocr_lang)) = snap else {
-        fail OcrError { message: "page_not_found: The page is not in this document." }
+    let (profile_dir, jpeg, adj, backend, ocr_lang) = match snap {
+        .Missing => fail OcrError { message: "page_not_found: The page is not in this document." }
+        .Cached(n) => return n
+        .Work(pd, jpg, a, bk, lang) => (pd, jpg, a, bk, lang)
     }
-    let (decoded, orig_w, orig_h) = try { decode_jpeg_with_fallback(jpeg.view_of(), 2600u32)? } catch {
+    let max_edge = if backend is .Paddle { 1536u32 } else { 2600u32 }
+    let (decoded, orig_w, orig_h) = try { decode_jpeg_with_fallback(jpeg.view_of(), max_edge)? } catch {
         _ => fail OcrError { message: "Failed to decode page image for OCR." }
     }
     let adjusted = apply_adjustments_rgba(decoded, adj)
@@ -234,18 +262,44 @@ pub fn session_run_ocr_page(
         if doc_find_index(s.doc, page_id, false) is .Some(idx) {
             if s.doc.pages[idx].adjustments == adj && s.doc.pages[idx].ocr_backend == backend && s.doc.pages[idx].ocr_language == ocr_lang {
                 s.doc.pages[idx].ocr = .Some(result)
+                session_bump_epoch(mut s)
             }
         }
     })
     count
 }
 
-/// Exports active pages (or selected `page_ids`) to a PDF file, running missing OCR first when `include_ocr` is true.
+priv fn is_canceled(cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(cancel, { f => f })
+}
+
+priv fn cancel_export_state(shared: std.sync.Shared<std.sync.Mutex<SessionState>>) {
+    std.sync.Shared.with_mutex(shared, { mut s =>
+        s.busy = false
+        s.busy_kind = ""
+        s.progress_percent = .None
+        s.message = t(s.lang, "Canceled")
+        session_bump_epoch(mut s)
+    })
+}
+
+priv struct ExportPageWork {
+    pub jpeg: Vec<u8>
+    pub adjustments: ImageAdjustments
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub dpi: u32
+    pub rotation: u32
+    pub words: Vec<RecognizedWord>
+}
+
+/// Exports active pages to a PDF file, running missing OCR first when `include_ocr` is true.
 pub fn session_export_pdf(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     path: str,
     include_ocr: bool,
     overwrite: bool,
+    cancel: std.sync.Shared<std.sync.Mutex<bool>>,
 ) -> (u64, u64) needs { WinPlatform, std.sys.Fs, std.sys.Clock } fails { PdfExportError } {
     let active_res: Result<Vec<str>, PdfExportError> = std.sync.Shared.with_mutex(shared, { mut s =>
         if s.busy { return .Err(PdfExportError { message: "busy: Finish or cancel the current operation first." }) }
@@ -257,15 +311,21 @@ pub fn session_export_pdf(
         s.scan_expected_secs = .None
         s.progress_percent = .Some(10u32)
         s.message = t(s.lang, "SavingPdf")
+        session_bump_epoch(mut s)
         .Ok(ids)
     })
     let active_ids = active_res?
 
     if include_ocr {
         for i in 0..active_ids.len() {
+            if is_canceled(cancel) {
+                cancel_export_state(shared)
+                fail PdfExportError { message: "Operation canceled." }
+            }
             let pid = active_ids[i].clone()
             let needs_ocr = std.sync.Shared.with_mutex(shared, { mut s =>
                 s.message = "OCR · page ${i + 1u64} / ${active_ids.len()} ..."
+                session_bump_epoch(mut s)
                 if doc_find_index(s.doc, pid, false) is .Some(idx) {
                     s.doc.pages[idx].ocr is .None
                 } else {
@@ -278,7 +338,9 @@ pub fn session_export_pdf(
                     std.sync.Shared.with_mutex(shared, { mut s =>
                         s.busy = false
                         s.busy_kind = ""
+                        s.progress_percent = .None
                         s.message = e.message.clone()
+                        session_bump_epoch(mut s)
                     })
                     fail PdfExportError { message: e.message }
                 }
@@ -286,8 +348,8 @@ pub fn session_export_pdf(
         }
     }
 
-    let raw_pages: Vec<(Vec<u8>, ImageAdjustments, u32, u32, u32, u32, Vec<RecognizedWord>)> = std.sync.Shared.with_mutex(shared, { s =>
-        let list: Vec<(Vec<u8>, ImageAdjustments, u32, u32, u32, u32, Vec<RecognizedWord>)> = []
+    let raw_pages: Vec<ExportPageWork> = std.sync.Shared.with_mutex(shared, { s =>
+        let list: Vec<ExportPageWork> = []
         for p in s.doc.pages {
             if p.removed { continue }
             let words: Vec<RecognizedWord> = if include_ocr && p.ocr is .Some(o) {
@@ -295,25 +357,60 @@ pub fn session_export_pdf(
             } else {
                 []
             }
-            list.push((p.jpeg.clone(), p.adjustments, p.pixel_width, p.pixel_height, p.dpi, p.rotation, words))
+            list.push(ExportPageWork {
+                jpeg: p.jpeg.clone()
+                adjustments: p.adjustments
+                pixel_width: p.pixel_width
+                pixel_height: p.pixel_height
+                dpi: p.dpi
+                rotation: p.rotation
+                words: words
+            })
         }
         list
     })
 
     // Run full-resolution JPEG adjustment encoding outside the SessionState mutex so UI polling stays smooth.
     let inputs: Vec<PdfPageInput> = []
-    for (raw_jpg, adj, pw, ph, dpi, rot, words) in raw_pages {
+    for i in 0..raw_pages.len() {
+        if is_canceled(cancel) {
+            cancel_export_state(shared)
+            fail PdfExportError { message: "Operation canceled." }
+        }
+        let adj = raw_pages[i].adjustments
+        let pw = raw_pages[i].pixel_width
+        let ph = raw_pages[i].pixel_height
+        let dpi = raw_pages[i].dpi
+        let rot = raw_pages[i].rotation
+        let empty_jpg: Vec<u8> = []
+        let empty_words: Vec<RecognizedWord> = []
+        let raw_jpg = std.mem.replace(mut raw_pages[i].jpeg, move empty_jpg)
+        let words = std.mem.replace(mut raw_pages[i].words, move empty_words)
         let jpg = try { export_page_jpeg(raw_jpg.view_of(), adj, 92u32)? } catch {
-            _ => raw_jpg.clone()
+            _ => {
+                std.sync.Shared.with_mutex(shared, { mut s =>
+                    s.busy = false
+                    s.busy_kind = ""
+                    s.progress_percent = .None
+                    s.message = "Failed to encode adjusted page image for PDF."
+                    session_bump_epoch(mut s)
+                })
+                fail PdfExportError { message: "Failed to encode adjusted page image for PDF." }
+            }
         }
         inputs.push(PdfPageInput {
-            jpeg: jpg
+            jpeg: move jpg
             pixel_width: pw
             pixel_height: ph
             dpi: dpi
             rotation: rot
-            words: words.clone()
+            words: move words
         })
+    }
+
+    if is_canceled(cancel) {
+        cancel_export_state(shared)
+        fail PdfExportError { message: "Operation canceled." }
     }
 
     let page_count = inputs.len()
@@ -327,6 +424,7 @@ pub fn session_export_pdf(
                 s.busy_kind = ""
                 s.progress_percent = .None
                 s.message = "${page_count} page(s) saved: ${path}"
+                session_bump_epoch(mut s)
             })
             (page_count, words)
         }
@@ -336,6 +434,7 @@ pub fn session_export_pdf(
                 s.busy_kind = ""
                 s.progress_percent = .None
                 s.message = err.message.clone()
+                session_bump_epoch(mut s)
             })
             fail err
         }

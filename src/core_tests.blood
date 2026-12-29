@@ -322,6 +322,7 @@ test "ocr hover aligns with real ui.Scene pointer Move coordinates at non-zero i
         preview_h: 1000u32
         mcp_settings: LocalMcpSettings {}
     }
+    sync_ui_from_session(mut ui_state, shared)
 
     let sh = ui.Window.headless(.Dark)
     let scene = ui.Scene.new<UiMsg>(1600.0, 1000.0)
@@ -341,7 +342,7 @@ test "ocr hover aligns with real ui.Scene pointer Move coordinates at non-zero i
         { s, mut v => draw_app(.Main, s, mut v) },
         { mut s, move msg, move cmds =>
             if msg is .OcrHoverMove { x, y, rx, ry, rw, rh } {
-                update_ocr_hover(mut s, shared, x, y, rx, ry, rw, rh)
+                let _ = update_ocr_hover(mut s, x, y, rx, ry, rw, rh)
             }
             move cmds
         },
@@ -349,4 +350,110 @@ test "ocr hover aligns with real ui.Scene pointer Move coordinates at non-zero i
     assert ui_state.hovered_ocr_word == "GIRAFFE"
     assert (ui_state.hover_x - mx).abs() < 4.0
     assert (ui_state.hover_y - (rect.y + 0.44 * rect.h)).abs() < 4.0
+}
+
+test "lan ipv4 filter and mdns parser reject loopback, metadata, and wan hosts" {
+    assert is_valid_lan_scanner_ipv4(192u8, 168u8, 1u8, 42u8)
+    assert is_valid_lan_scanner_ipv4(10u8, 0u8, 0u8, 5u8)
+    assert is_valid_lan_scanner_ipv4(172u8, 16u8, 0u8, 1u8)
+    assert !is_valid_lan_scanner_ipv4(127u8, 0u8, 0u8, 1u8)
+    assert !is_valid_lan_scanner_ipv4(169u8, 254u8, 169u8, 254u8)
+    assert !is_valid_lan_scanner_ipv4(8u8, 8u8, 8u8, 8u8)
+    assert !is_valid_lan_scanner_ipv4(0u8, 0u8, 0u8, 0u8)
+
+    // DNS response: 0 questions, 5 answers (1 SRV + 4 A records: loopback, metadata, WAN, LAN)
+    let pkt: Vec<u8> = [
+        0u8, 0u8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8,
+        // Answer 1: "hp._uscan._tcp.local" SRV (33) -> port 8080, target "hp.local"
+        2u8, 'h', 'p', 6u8, '_', 'u', 's', 'c', 'a', 'n', 4u8, '_', 't', 'c', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 33u8, 0u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 16u8,
+        0u8, 0u8, 0u8, 0u8, 0x1fu8, 0x90u8,
+        2u8, 'h', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        // Answer 2: "hp.local" A -> 127.0.0.1 (rejected)
+        2u8, 'h', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8,
+        127u8, 0u8, 0u8, 1u8,
+        // Answer 3: "hp.local" A -> 169.254.169.254 (rejected)
+        2u8, 'h', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8,
+        169u8, 254u8, 169u8, 254u8,
+        // Answer 4: "hp.local" A -> 8.8.8.8 (rejected)
+        2u8, 'h', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8,
+        8u8, 8u8, 8u8, 8u8,
+        // Answer 5: "hp.local" A -> 192.168.1.42 (accepted)
+        2u8, 'h', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8,
+        192u8, 168u8, 1u8, 42u8,
+    ]
+    let srvs: Vec<MdnsSrv> = []
+    let hosts: Vec<MdnsHost> = []
+    mdns_parse_packet(pkt.view_of(), mut srvs, mut hosts)
+    let urls = mdns_resolve_urls(srvs.view_of(), hosts.view_of())
+    assert urls.len() == 1u64
+    assert urls[0u64] == "http://192.168.1.42:8080/"
+}
+
+test "normalize_address rejects invalid ports, backslashes, whitespace and scan xml escapes version" {
+    assert (try normalize_address("http://192.168.1.20:0")).is_err()
+    assert (try normalize_address("http://192.168.1.20:70000")).is_err()
+    assert (try normalize_address("http://192.168.1.20:abc")).is_err()
+    assert (try normalize_address("http://192.168.1.20\\evil")).is_err()
+    assert (try normalize_address("http://192.168.1.20 /foo")).is_err()
+
+    let caps = ScannerCapabilities {
+        model: "Test"
+        resolutions: [300u32]
+        color_modes: ["RGB24"]
+        max_width: 2480u32
+        max_height: 3508u32
+        version: "2.63<evil>&\"'"
+        uuid: .None
+    }
+    let xml_out = build_scan_settings_xml(caps, ScanSettings {})
+    assert !xml_out.contains("<evil>")
+    assert xml_out.contains("&lt;evil&gt;")
+    assert xml_out.contains("&amp;")
+}
+
+test "apply_adjustments_rgba fast paths and rotate_rgba_owned all angles" {
+    let px: Vec<u8> = [
+        100u8, 120u8, 140u8, 255u8,
+        200u8, 50u8, 30u8, 255u8,
+        40u8, 180u8, 90u8, 255u8,
+        10u8, 20u8, 30u8, 128u8,
+    ]
+    let img = image.Image { w: 2u32, h: 2u32, pixels: px }
+
+    // saturation == 0 LUT fast path
+    let lut_img = apply_adjustments_rgba(img, ImageAdjustments { brightness: 15i32, contrast: 20i32, saturation: 0i32 })
+    assert lut_img.pixels[0u64] > 100u8
+    assert lut_img.pixels[15u64] == 128u8
+
+    // saturation != 0 fixed-point fast path: -100 desaturates to gray, +50 boosts chroma
+    let gray_img = apply_adjustments_rgba(img, ImageAdjustments { brightness: 0i32, contrast: 0i32, saturation: -100i32 })
+    assert gray_img.pixels[4u64] == gray_img.pixels[5u64]
+    assert gray_img.pixels[5u64] == gray_img.pixels[6u64]
+    assert gray_img.pixels[7u64] == 255u8
+    let vivid_img = apply_adjustments_rgba(img, ImageAdjustments { brightness: 0i32, contrast: 0i32, saturation: 50i32 })
+    assert vivid_img.pixels[4u64] > 200u8
+    assert vivid_img.pixels[15u64] == 128u8
+
+    // rotate_rgba_owned 0 / 90 / 180 / 270
+    let base_px: Vec<u8> = [10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8]
+    let i0 = image.Image { w: 2u32, h: 1u32, pixels: base_px.clone() }
+    let r0 = rotate_rgba_owned(move i0, 0u32)
+    assert r0.w == 2u32 && r0.h == 1u32 && r0.pixels[0u64] == 10u8 && r0.pixels[4u64] == 40u8
+
+    let i90 = image.Image { w: 2u32, h: 1u32, pixels: base_px.clone() }
+    let r90 = rotate_rgba_owned(move i90, 90u32)
+    assert r90.w == 1u32 && r90.h == 2u32 && r90.pixels[0u64] == 10u8 && r90.pixels[4u64] == 40u8
+
+    let i180 = image.Image { w: 2u32, h: 1u32, pixels: base_px.clone() }
+    let r180 = rotate_rgba_owned(move i180, 180u32)
+    assert r180.w == 2u32 && r180.h == 1u32 && r180.pixels[0u64] == 40u8 && r180.pixels[4u64] == 10u8
+
+    let i270 = image.Image { w: 2u32, h: 1u32, pixels: base_px }
+    let r270 = rotate_rgba_owned(move i270, 270u32)
+    assert r270.w == 1u32 && r270.h == 2u32 && r270.pixels[0u64] == 40u8 && r270.pixels[4u64] == 10u8
 }

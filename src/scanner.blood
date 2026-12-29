@@ -35,6 +35,10 @@ pub fn local_http_config() -> http.ClientFetchConfig {
     http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
 }
 
+pub fn internet_https_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+}
+
 priv fn join_url(base: str, path: str) -> str {
     if base.ends_with("/") {
         if path.starts_with("/") {
@@ -83,8 +87,8 @@ priv fn ensure_http_ok(status: u16) fails { ScanError } {
 priv fn parse_u32_opt(s: str) -> Option<u32> {
     let v: Option<u64> = try std.num.parse_u64(s)
     match v {
-        .Some(n) => .Some(n.to_u32())
-        .None => .None
+        .Some(n) if n <= 0xFFFF_FFFFu64 => .Some(n.to_u32())
+        _ => .None
     }
 }
 
@@ -158,7 +162,7 @@ pub fn parse_capabilities_xml(raw_xml: str) -> ScannerCapabilities fails { ScanE
                             } else if in_discrete && local == "YResolution" {
                                 if parse_u32_opt(val) is .Some(v) { cur_y = .Some(v) }
                             } else if local == "DiscreteResolution" {
-                                if cur_x is .Some(x) && cur_y is .Some(y) && x == y && !resolutions.contains(x) {
+                                if cur_x is .Some(x) && cur_y is .Some(y) && x > 0u32 && x == y && !resolutions.contains(x) {
                                     resolutions.push(x)
                                 }
                                 in_discrete = false
@@ -185,6 +189,9 @@ pub fn parse_capabilities_xml(raw_xml: str) -> ScannerCapabilities fails { ScanE
         fail ScanError { message: "The scanner does not report a supported flatbed." }
     }
     let .Some(mh) = max_height else {
+        fail ScanError { message: "The scanner does not report a supported flatbed." }
+    }
+    if mw == 0u32 || mh == 0u32 {
         fail ScanError { message: "The scanner does not report a supported flatbed." }
     }
     if resolutions.is_empty() || color_modes.is_empty() || !supports_jpeg {
@@ -356,24 +363,55 @@ pub fn get_device_status(address: str, lang: Lang, timeout_ms: u64) -> DeviceSta
     DeviceStatus { printer: printer_state, scanner: scanner_state, ink: ink, calibration: calibration }
 }
 
+priv fn xml_escape_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
 pub fn build_scan_settings_xml(caps: ScannerCapabilities, settings: ScanSettings) -> str {
     let w = if settings.a4 { std.num.min<u32>(2480u32, caps.max_width) } else { caps.max_width }
     let h = if settings.a4 { std.num.min<u32>(3508u32, caps.max_height) } else { caps.max_height }
     let intent = if settings.preview { "Preview" } else { "Document" }
-    "<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\"><pwg:Version>${caps.version}</pwg:Version><scan:Intent>${intent}</scan:Intent><pwg:ScanRegions><pwg:ScanRegion><pwg:Height>${h}</pwg:Height><pwg:Width>${w}</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>Platen</pwg:InputSource><scan:ColorMode>${settings.color_mode}</scan:ColorMode><scan:XResolution>${settings.dpi}</scan:XResolution><scan:YResolution>${settings.dpi}</scan:YResolution><scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt></scan:ScanSettings>"
+    let ver_esc = xml_escape_text(caps.version)
+    let mode_esc = xml_escape_text(settings.color_mode)
+    "<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\"><pwg:Version>${ver_esc}</pwg:Version><scan:Intent>${intent}</scan:Intent><pwg:ScanRegions><pwg:ScanRegion><pwg:Height>${h}</pwg:Height><pwg:Width>${w}</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>Platen</pwg:InputSource><scan:ColorMode>${mode_esc}</scan:ColorMode><scan:XResolution>${settings.dpi}</scan:XResolution><scan:YResolution>${settings.dpi}</scan:YResolution><scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt></scan:ScanSettings>"
 }
 
 priv fn strip_default_port(url: str) -> str {
-    if url.starts_with("http://") {
-        let rest = url[7..url.len()]
-        if (try rest.find(":80/")) is .Ok(i) {
-            return "http://${rest[0..i]}${rest[(i + 3u64)..rest.len()]}"
-        }
+    let (prefix_len, def_port): (u64, str) = if url.starts_with("http://") {
+        (7u64, ":80")
     } else if url.starts_with("https://") {
-        let rest = url[8..url.len()]
-        if (try rest.find(":443/")) is .Ok(i) {
-            return "https://${rest[0..i]}${rest[(i + 4u64)..rest.len()]}"
-        }
+        (8u64, ":443")
+    } else {
+        return url.clone()
+    }
+    let rest = url[prefix_len..url.len()]
+    let auth_end = match try rest.find("/") {
+        .Ok(i) => i
+        .Err(_) => rest.len()
+    }
+    let auth = rest[0..auth_end]
+    if auth.ends_with(def_port) {
+        let scheme = url[0..prefix_len]
+        let host_only = auth[0..(auth.len() - def_port.len())]
+        let tail = rest[auth_end..rest.len()]
+        return "${scheme}${host_only}${tail}"
     }
     url.clone()
 }
@@ -391,8 +429,21 @@ priv fn resolve_job_url(base: str, location: str) -> str fails { ScanError } {
         fail ScanError { message: "The scanner provided an unexpected job address." }
     }
     let rel = norm_full[norm_base.len()..norm_full.len()].clone()
-    if !rel.starts_with("eSCL/ScanJobs/") || rel.contains("..") {
+    if !rel.starts_with("eSCL/ScanJobs/") || rel == "eSCL/ScanJobs/" || rel.contains("..") {
         fail ScanError { message: "The scanner provided an unexpected job address." }
+    }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '?' || b == '#' || b == '\\' {
+            fail ScanError { message: "The scanner provided an unexpected job address." }
+        }
+        if b == '%' && i + 2u64 < rel.len() {
+            let h1 = std.text.ascii_lower(rel.byte(i + 1u64))
+            let h2 = std.text.ascii_lower(rel.byte(i + 2u64))
+            if (h1 == '2' && (h2 == 'e' || h2 == 'f')) || (h1 == '5' && h2 == 'c') {
+                fail ScanError { message: "The scanner provided an unexpected job address." }
+            }
+        }
     }
     norm_full
 }

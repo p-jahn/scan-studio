@@ -14,28 +14,106 @@ pub struct AddressError {
     pub message: str
 }
 
+priv fn is_valid_host_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+}
+
 /// Validates and normalizes an eSCL device base URL (http:// or https://, host[:port], path `/` only).
 pub fn normalize_address(raw: str) -> str fails { AddressError } {
+    let bad_msg = "Please enter only the printer address, for example http://192.168.1.20."
     let s = raw.trim()
     let scheme = if s.starts_with("http://") {
         "http://"
     } else if s.starts_with("https://") {
         "https://"
     } else {
-        fail AddressError { message: "Please enter only the printer address, for example http://192.168.1.20." }
+        fail AddressError { message: bad_msg }
     }
     let rest = s[scheme.len()..s.len()].clone()
-    if rest.is_empty() || rest.contains("@") || rest.contains("?") || rest.contains("#") {
-        fail AddressError { message: "Please enter only the printer address, for example http://192.168.1.20." }
+    if rest.is_empty() {
+        fail AddressError { message: bad_msg }
     }
     let host_port = if rest.ends_with("/") {
         rest[0..rest.len() - 1u64].clone()
     } else {
         rest
     }
-    if host_port.is_empty() || host_port.contains("/") {
-        fail AddressError { message: "Please enter only the printer address, for example http://192.168.1.20." }
+    if host_port.is_empty() {
+        fail AddressError { message: bad_msg }
     }
+    for i in 0..host_port.len() {
+        let b = host_port.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '\\' || b == '@' || b == '?' || b == '#' || b == '/' {
+            fail AddressError { message: bad_msg }
+        }
+    }
+
+    let port_opt: Option<str> = if host_port.starts_with("[") {
+        let close_idx = try { host_port.find("]")? } catch {
+            _ => fail AddressError { message: bad_msg }
+        }
+        let ipv6 = host_port[1u64..close_idx]
+        if ipv6.is_empty() {
+            fail AddressError { message: bad_msg }
+        }
+        for i in 0..ipv6.len() {
+            let b = ipv6.byte(i)
+            if !std.text.is_ascii_hexdigit(b) && b != ':' {
+                fail AddressError { message: bad_msg }
+            }
+        }
+        let after = close_idx + 1u64
+        if after == host_port.len() {
+            .None
+        } else if host_port.byte(after) == ':' {
+            .Some(host_port[(after + 1u64)..host_port.len()].clone())
+        } else {
+            fail AddressError { message: bad_msg }
+        }
+    } else {
+        if host_port.contains("[") || host_port.contains("]") {
+            fail AddressError { message: bad_msg }
+        }
+        let (host, p_opt): (str, Option<str>) = match try host_port.find(":") {
+            .Ok(colon_idx) => {
+                let h = host_port[0u64..colon_idx].clone()
+                let p = host_port[(colon_idx + 1u64)..host_port.len()].clone()
+                if p.contains(":") {
+                    fail AddressError { message: bad_msg }
+                }
+                (h, .Some(p))
+            }
+            .Err(_) => (host_port.clone(), .None)
+        }
+        if host.is_empty() || host.len() > 253u64 || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+            fail AddressError { message: bad_msg }
+        }
+        for i in 0..host.len() {
+            if !is_valid_host_byte(host.byte(i)) {
+                fail AddressError { message: bad_msg }
+            }
+        }
+        p_opt
+    }
+
+    if port_opt is .Some(port_s) {
+        if port_s.is_empty() || port_s.len() > 5u64 {
+            fail AddressError { message: bad_msg }
+        }
+        for i in 0..port_s.len() {
+            let b = port_s.byte(i)
+            if b < '0' || b > '9' {
+                fail AddressError { message: bad_msg }
+            }
+        }
+        let port_val = try { std.num.parse_u64(port_s)? } catch {
+            _ => fail AddressError { message: bad_msg }
+        }
+        if port_val < 1u64 || port_val > 65535u64 {
+            fail AddressError { message: bad_msg }
+        }
+    }
+
     "${scheme}${host_port}/"
 }
 
@@ -78,7 +156,7 @@ pub fn save_device(profile_dir: str, device: PrinterDevice) needs { std.sys.Fs }
     std.sys.Fs.make_dir_all(profile_dir)?
     let path = std.path.join(profile_dir, "device.json")
     let encoded = std.json.encode<PrinterDevice>(device)
-    std.sys.write_text(path, encoded)?
+    atomic_write_text(path, encoded, true)?
 }
 
 pub fn default_profile_dir() -> str needs { std.sys.Env } {
@@ -128,5 +206,5 @@ pub fn save_window_geometry(profile_dir: str, geom: WindowGeometry) needs { std.
     let _ = try std.sys.Fs.make_dir_all(profile_dir)
     let path = std.path.join(profile_dir, "window.json")
     let encoded = std.json.encode<WindowGeometry>(geom)
-    let _ = try std.sys.write_text(path, encoded)
+    let _ = try atomic_write_text(path, encoded, true)
 }

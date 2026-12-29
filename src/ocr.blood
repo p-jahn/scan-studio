@@ -83,8 +83,7 @@ pub fn recognize_rgba_windows(
     }
 
     let lang_b = std.bytes.of_str(language)
-    let out: Vec<u8> = Vec.with_capacity<u8>(262_144u64)
-    for _ in 0..262_144u64 { out.push(0u8) }
+    let out = Vec.filled<u8>(262_144u64, 0u8)
 
     let n = WinPlatform.ocr_rgba(work.pixels.view_of(), work.w, work.h, lang_b.view_of(), mut out.items.slice_mut(0u64, 262_144u64))
     if n == -2i64 {
@@ -157,8 +156,7 @@ pub fn det_extract_boxes(prob_map: [f32], dw: u32, dh: u32, img_w: u32, img_h: u
     let sx_det = img_w.to_f32() / dw.to_f32()
     let sy_det = img_h.to_f32() / dh.to_f32()
 
-    let visited: Vec<u8> = Vec.with_capacity<u8>(plane)
-    for _ in 0..plane { visited.push(0u8) }
+    let visited = Vec.filled<u8>(plane, 0u8)
     let queue: Vec<u64> = Vec.with_capacity<u64>(4096u64)
 
     for y in 0..dh64 {
@@ -311,16 +309,15 @@ pub fn ctc_decode_words(
             }
         }
 
-        let tok: Option<str> = .None
+        let tok_idx: Option<u64> = .None
         let is_space = false
         if t < t_steps && best_c != 0u64 && best_c != prev_cls {
             let di = best_c - 1u64
             if di < dict.len {
-                let s = dict[di]
-                if s == " " {
+                if dict[di] == " " {
                     is_space = true
                 } else {
-                    tok = .Some(s.clone())
+                    tok_idx = .Some(di)
                 }
             } else {
                 is_space = true
@@ -354,9 +351,11 @@ pub fn ctc_decode_words(
             word_buf.clear()
             word_t0 = -1i64
             word_t1 = -1i64
-        } else if tok is .Some(ts) {
+        } else if tok_idx is .Some(di) {
+            let ts = dict[di]
             if !ts.is_empty() && word_buf.len() + ts.len() < 512u64 {
-                for b in std.bytes.of_str(ts).view_of() {
+                for bi in 0..ts.len() {
+                    let b = ts.byte(bi)
                     let clean = if b == '\t' || b == '\r' || b == '\n' { ' ' } else { b }
                     word_buf.push_byte(clean)
                 }
@@ -413,8 +412,7 @@ pub fn recognize_rgba_paddle(
     let det_plane = dw.to_u64() * dh.to_u64()
     let det_in_len = det_plane * 3u64
 
-    let det_in: Vec<f32> = Vec.with_capacity<f32>(det_in_len)
-    for _ in 0..det_in_len { det_in.push(0.0) }
+    let det_in = Vec.filled<f32>(det_in_len, 0.0)
 
     // PP-OCRv5 det normalization (BGR order with ImageNet mean/std)
     let sx_det = width.to_f32() / dw.to_f32()
@@ -433,8 +431,7 @@ pub fn recognize_rgba_paddle(
         }
     }
 
-    let prob_map: Vec<f32> = Vec.with_capacity<f32>(det_plane)
-    for _ in 0..det_plane { prob_map.push(0.0) }
+    let prob_map = Vec.filled<f32>(det_plane, 0.0)
     let d0: i64 = 0i64
     let d1: i64 = 0i64
     let d2: i64 = 0i64
@@ -457,75 +454,130 @@ pub fn recognize_rgba_paddle(
     let boxes = det_extract_boxes(prob_map.view_of(), dw, dh, width, height)
     sort_boxes_reading_order(mut boxes)
 
-    // ── Stage 2 & 3: Orientation + CTC Recognition per detected line ────────
+    // ── Stage 2: Batched Orientation Classification (48 x 192) ──────────────
     let words: Vec<RecognizedWord> = []
     let sx = orig_w.to_f64() / width.to_f64()
     let sy = orig_h.to_f64() / height.to_f64()
 
-    let cls_h: u64 = 48u64
-    let cls_w: u64 = 192u64
-    let cls_plane = cls_h * cls_w
-    let cls_in: Vec<f32> = Vec.with_capacity<f32>(cls_plane * 3u64)
-    for _ in 0..(cls_plane * 3u64) { cls_in.push(0.0) }
-    let cls_out: Vec<f32> = Vec.with_capacity<f32>(16u64)
-    for _ in 0..16u64 { cls_out.push(0.0) }
+    let valid_indices: Vec<u64> = Vec.with_capacity<u64>(boxes.len())
+    for bi in 0..boxes.len() {
+        let bx = boxes[bi]
+        if (bx.x1 - bx.x0) >= 4.0 && (bx.y1 - bx.y0) >= 4.0 {
+            valid_indices.push(bi)
+        }
+    }
 
+    let valid_n = valid_indices.len()
+    let flips = Vec.filled<u8>(valid_n, 0u8)
+
+    if valid_n > 0u64 {
+        let cls_h: u64 = 48u64
+        let cls_w: u64 = 192u64
+        let cls_plane = cls_h * cls_w
+        let cls_item_len = cls_plane * 3u64
+        let cls_batch_max: u64 = 16u64
+        let cls_batch_in = Vec.filled<f32>(cls_batch_max * cls_item_len, 0.0)
+        let cls_batch_out = Vec.filled<f32>(cls_batch_max * 2u64 + 16u64, 0.0)
+
+        let batch_start: u64 = 0u64
+        while batch_start < valid_n {
+            let batch_n = std.num.min<u64>(cls_batch_max, valid_n - batch_start)
+            for k in 0..batch_n {
+                let bx = boxes[valid_indices[batch_start + k]]
+                let cw = bx.x1 - bx.x0
+                let ch = bx.y1 - bx.y0
+                let used_w_raw = ceil_u32(48.0 * cw / ch).to_u64()
+                let used_w = std.num.clamp<u64>(used_w_raw, 1u64, cls_w)
+                let base = k * cls_item_len
+                for y in 0..cls_h {
+                    let fy = bx.y0 + (y.to_f32() + 0.5) * (ch / 48.0)
+                    for x in 0..cls_w {
+                        let idx = base + y * cls_w + x
+                        if x < used_w {
+                            let fx = bx.x0 + (x.to_f32() + 0.5) * (cw / used_w.to_f32())
+                            let (r, g, b) = sample_bilinear_rgb(rgba, width, height, fx, fy)
+                            cls_batch_in[idx] = (b / 255.0 - 0.5) / 0.5
+                            cls_batch_in[cls_plane + idx] = (g / 255.0 - 0.5) / 0.5
+                            cls_batch_in[2u64 * cls_plane + idx] = (r / 255.0 - 0.5) / 0.5
+                        } else {
+                            cls_batch_in[idx] = 0.0
+                            cls_batch_in[cls_plane + idx] = 0.0
+                            cls_batch_in[2u64 * cls_plane + idx] = 0.0
+                        }
+                    }
+                }
+            }
+
+            let cd0: i64 = 0i64
+            let cd1: i64 = 0i64
+            let cd2: i64 = 0i64
+            let cls_in_len = batch_n * cls_item_len
+            let cls_out_cap = batch_n * 2u64 + 16u64
+            let cls_n = WinPlatform.ort_run_f32(
+                1i32,
+                cls_batch_in.view_of()[0..cls_in_len],
+                batch_n.to_i64(),
+                3i64,
+                48i64,
+                192i64,
+                mut cls_batch_out.items.slice_mut(0u64, cls_out_cap),
+                mut cd0,
+                mut cd1,
+                mut cd2,
+            )
+            if cls_n >= (batch_n * 2u64).to_i64() {
+                for k in 0..batch_n {
+                    let o0 = cls_batch_out[k * 2u64]
+                    let o1 = cls_batch_out[k * 2u64 + 1u64]
+                    if o1 > o0 && o1 > 0.9 {
+                        flips[batch_start + k] = 1u8
+                    }
+                }
+            } else if batch_n > 1u64 {
+                // Fallback for ONNX models with a static batch dimension of 1
+                for k in 0..batch_n {
+                    let sd0: i64 = 0i64
+                    let sd1: i64 = 0i64
+                    let sd2: i64 = 0i64
+                    let s_off = k * cls_item_len
+                    let single_n = WinPlatform.ort_run_f32(
+                        1i32,
+                        cls_batch_in.view_of()[s_off..(s_off + cls_item_len)],
+                        1i64,
+                        3i64,
+                        48i64,
+                        192i64,
+                        mut cls_batch_out.items.slice_mut(0u64, 16u64),
+                        mut sd0,
+                        mut sd1,
+                        mut sd2,
+                    )
+                    if single_n >= 2i64 && cls_batch_out[1u64] > cls_batch_out[0u64] && cls_batch_out[1u64] > 0.9 {
+                        flips[batch_start + k] = 1u8
+                    }
+                }
+            }
+            batch_start += batch_n
+        }
+    }
+
+    // ── Stage 3: CTC Recognition per detected line (reused buffers) ─────────
     let rec_in: Vec<f32> = []
     let rec_out: Vec<f32> = []
 
-    for bi in 0..boxes.len() {
-        let bx = boxes[bi]
+    for vi in 0..valid_n {
+        let bx = boxes[valid_indices[vi]]
         let cw = bx.x1 - bx.x0
         let ch = bx.y1 - bx.y0
-        if cw < 4.0 || ch < 4.0 { continue }
+        let flip180 = flips[vi] != 0u8
 
-        // Stage 2: orientation classifier (48 x 192)
-        let flip180 = false
-        let used_w_raw = ceil_u32(48.0 * cw / ch).to_u64()
-        let used_w = std.num.clamp<u64>(used_w_raw, 1u64, cls_w)
-        for y in 0..cls_h {
-            let fy = bx.y0 + (y.to_f32() + 0.5) * (ch / 48.0)
-            for x in 0..cls_w {
-                let idx = y * cls_w + x
-                if x < used_w {
-                    let fx = bx.x0 + (x.to_f32() + 0.5) * (cw / used_w.to_f32())
-                    let (r, g, b) = sample_bilinear_rgb(rgba, width, height, fx, fy)
-                    cls_in[idx] = (b / 255.0 - 0.5) / 0.5
-                    cls_in[cls_plane + idx] = (g / 255.0 - 0.5) / 0.5
-                    cls_in[2u64 * cls_plane + idx] = (r / 255.0 - 0.5) / 0.5
-                } else {
-                    cls_in[idx] = 0.0
-                    cls_in[cls_plane + idx] = 0.0
-                    cls_in[2u64 * cls_plane + idx] = 0.0
-                }
-            }
-        }
-        let cd0: i64 = 0i64
-        let cd1: i64 = 0i64
-        let cd2: i64 = 0i64
-        let cls_n = WinPlatform.ort_run_f32(
-            1i32,
-            cls_in.view_of(),
-            1i64,
-            3i64,
-            48i64,
-            192i64,
-            mut cls_out.items.slice_mut(0u64, 16u64),
-            mut cd0,
-            mut cd1,
-            mut cd2,
-        )
-        if cls_n >= 2i64 && cls_out[1u64] > cls_out[0u64] && cls_out[1u64] > 0.9 {
-            flip180 = true
-        }
-
-        // Stage 3: CTC recognition (height = 48, dynamic width)
         let rec_h: u64 = 48u64
         let rec_w = std.num.clamp<u64>(ceil_u32(48.0 * cw / ch).to_u64(), 16u64, 2048u64)
         let rec_plane = rec_h * rec_w
         let rec_in_len = rec_plane * 3u64
-        rec_in.clear()
-        for _ in 0..rec_in_len { rec_in.push(0.0) }
+        if rec_in.len() < rec_in_len {
+            rec_in = Vec.filled<f32>(rec_in_len, 0.0)
+        }
 
         for y in 0..rec_h {
             let ty = if flip180 { (rec_h - 1u64 - y).to_f32() } else { y.to_f32() }
@@ -544,15 +596,16 @@ pub fn recognize_rgba_paddle(
         let max_t = (rec_w / 4u64) + 16u64
         let max_c = dict.len() + 64u64
         let rec_out_cap = max_t * max_c
-        rec_out.clear()
-        for _ in 0..rec_out_cap { rec_out.push(0.0) }
+        if rec_out.len() < rec_out_cap {
+            rec_out = Vec.filled<f32>(rec_out_cap, 0.0)
+        }
 
         let rd0: i64 = 0i64
         let rd1: i64 = 0i64
         let rd2: i64 = 0i64
         let rec_n = WinPlatform.ort_run_f32(
             2i32,
-            rec_in.view_of(),
+            rec_in.view_of()[0..rec_in_len],
             1i64,
             3i64,
             48i64,
@@ -563,7 +616,7 @@ pub fn recognize_rgba_paddle(
             mut rd2,
         )
         if rec_n > 0i64 && rd1 > 0i64 && rd2 > 1i64 {
-            ctc_decode_words(rec_out.view_of(), rd1.to_u64(), rd2.to_u64(), dict.view_of(), bx, flip180, sx, sy, mut words)
+            ctc_decode_words(rec_out.view_of()[0..rec_out_cap], rd1.to_u64(), rd2.to_u64(), dict.view_of(), bx, flip180, sx, sy, mut words)
         }
     }
 

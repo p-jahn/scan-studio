@@ -144,7 +144,7 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
                             .None
                         })
                         if target_pt is .Some((hx, hy)) {
-                            update_ocr_hover(mut ui_state, shared, hx, hy, rect.x, rect.y, rect.w, rect.h)
+                            let _ = update_ocr_hover(mut ui_state, hx, hy, rect.x, rect.y, rect.w, rect.h)
                         }
                     }
                     r.restore_slot(ix, move slot)
@@ -196,9 +196,11 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
 
 priv fn run_cli_paddle_test(jpg_path: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
     let profile = default_profile_dir()
+    let cancel = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move cancel)
     if !paddle_is_installed(profile) {
         let _ = try std.sys.Stdio.write_out("Downloading and verifying PaddleOCR...\n")
-        match try install_paddle_ocr(profile) {
+        match try install_paddle_ocr(profile, cancel) {
             .Ok(_) => { let _ = try std.sys.Stdio.write_out("PaddleOCR installed.\n") }
             .Err(e) => {
                 std.sys.Stdio.eprintln("Install failed: ${e.message}")
@@ -289,7 +291,7 @@ priv fn run_cli_scan_test(out_pdf: str) -> u8 needs { std.sys.Host, WinPlatform,
         }
     }
     let _ = try std.sys.Stdio.write_out("OCR recognized ${ocr_words} word(s). Exporting PDF to ${out_pdf}...\n")
-    match try session_export_pdf(shared, out_pdf, ocr_words > 0u64, true) {
+    match try session_export_pdf(shared, out_pdf, ocr_words > 0u64, true, cancel) {
         .Ok((pages, words)) => {
             let _ = try std.sys.Stdio.write_out("SUCCESS: Saved ${pages} page(s), ${words} OCR word(s) to ${out_pdf}\n")
             0u8
@@ -315,29 +317,41 @@ priv fn bg_worker_loop(
                 .Probe => {
                     session_probe_device(shared)
                     let _ = ev_sink.try_send(.StatusUpdated)
+                    let _ = WinPlatform.wake_window()
                 }
                 .Discover => {
                     let devs = discover_printers(3000u32)
                     let _ = ev_sink.try_send(.Discovered { devices: devs })
+                    let _ = WinPlatform.wake_window()
                 }
                 .RefreshStatus => {
                     session_probe_device(shared, true)
                     let _ = ev_sink.try_send(.StatusUpdated)
+                    let _ = WinPlatform.wake_window()
                 }
                 .Scan { settings } => {
                     let _ = try session_run_scan(shared, settings, cancel)
                     let _ = ev_sink.try_send(.PreviewUpdated)
+                    let _ = WinPlatform.wake_window()
                 }
                 .OcrPage { page_id } => {
                     match try session_run_ocr_page(shared, page_id) {
-                        .Ok(_) => { let _ = ev_sink.try_send(.PreviewUpdated) }
+                        .Ok(_) => {
+                            let _ = ev_sink.try_send(.PreviewUpdated)
+                            let _ = WinPlatform.wake_window()
+                        }
                         .Err(e) => {
-                            std.sync.Shared.with_mutex(shared, { mut ss => ss.message = e.message.clone() })
+                            std.sync.Shared.with_mutex(shared, { mut ss =>
+                                ss.message = e.message.clone()
+                                session_bump_epoch(mut ss)
+                            })
                             let _ = ev_sink.try_send(.StatusUpdated)
+                            let _ = WinPlatform.wake_window()
                         }
                     }
                 }
                 .InstallPaddle => {
+                    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
                     let pdir = std.sync.Shared.with_mutex(shared, { mut ss =>
                         ss.busy = true
                         ss.busy_kind = "download"
@@ -345,17 +359,23 @@ priv fn bg_worker_loop(
                         ss.scan_expected_secs = .None
                         ss.progress_percent = .Some(10u32)
                         ss.message = "Downloading PaddleOCR (ONNX Runtime + PP-OCRv5 models) ..."
+                        session_bump_epoch(mut ss)
                         ss.profile_dir.clone()
                     })
-                    match try install_paddle_ocr(pdir) {
+                    let inst_res = provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
+                        try install_paddle_ocr(pdir, cancel)
+                    }
+                    match inst_res {
                         .Ok(_) => {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
                                 ss.busy = false
                                 ss.busy_kind = ""
                                 ss.progress_percent = .Some(100u32)
                                 ss.message = "PaddleOCR installed."
+                                session_bump_epoch(mut ss)
                             })
                             let _ = ev_sink.try_send(.PaddleInstalled { ok: true, error: .None })
+                            let _ = WinPlatform.wake_window()
                         }
                         .Err(e) => {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
@@ -363,18 +383,34 @@ priv fn bg_worker_loop(
                                 ss.busy_kind = ""
                                 ss.progress_percent = .None
                                 ss.message = e.message.clone()
+                                session_bump_epoch(mut ss)
                             })
                             let _ = ev_sink.try_send(.PaddleInstalled { ok: false, error: .Some(e.message) })
+                            let _ = WinPlatform.wake_window()
                         }
                     }
                 }
                 .ExportPdf { path, include_ocr } => {
-                    let _ = try session_export_pdf(shared, path, include_ocr, true)
+                    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
+                    let _ = try session_export_pdf(shared, path, include_ocr, true, cancel)
                     let _ = ev_sink.try_send(.StatusUpdated)
+                    let _ = WinPlatform.wake_window()
                 }
             }
         }
     }
+}
+
+priv fn capture_window_geometry(cur: WindowGeometry) -> WindowGeometry needs { WinPlatform } {
+    let gx: i32 = 0i32
+    let gy: i32 = 0i32
+    let gw: i32 = 0i32
+    let gh: i32 = 0i32
+    let gmax: i32 = 0i32
+    if WinPlatform.get_window_rect(mut gx, mut gy, mut gw, mut gh, mut gmax) != 0i32 {
+        return WindowGeometry { x: gx, y: gy, width: gw, height: gh, maximized: gmax != 0i32 }
+    }
+    cur
 }
 
 priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std.sys.Host, WinPlatform, ui.WindowHost, std.tasks.Tasks } {
@@ -427,7 +463,7 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
         accent_rgb: WinPlatform.accent_rgb()
         hidden_in_tray: start_hidden
         picker_open: !has_initial_dev
-        picker_auto_select: !has_initial_dev
+        picker_auto_select: false
         picker_status: if !has_initial_dev { t(lang, "Searching") } else { "" }
         mcp_settings: mcp_cfg
         mcp_status: mcp_stat
@@ -436,10 +472,12 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
     }
     sync_ui_from_session(mut ui_state, shared)
 
-    let cmd_ch = std.sync.Channel.new<BgCmd>(32u64)
+    let cmd_ch = std.sync.Channel.new<BgCmd>(0u64)
     let cmd_sink = cmd_ch.sink()
-    let ev_ch = std.sync.Channel.new<BgEvent>(32u64)
+    let ev_ch = std.sync.Channel.new<BgEvent>(0u64)
     let ev_sink = ev_ch.sink()
+    let mcp_wake_ch = std.sync.Channel.new<u8>(0u64)
+    let mcp_wake_sink = mcp_wake_ch.sink()
 
     if has_initial_dev {
         let _ = cmd_sink.try_send(.Probe)
@@ -463,8 +501,10 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
     if !sh.is_open() {
         std.sync.Sink.release(move cmd_sink)
         std.sync.Sink.release(move ev_sink)
+        std.sync.Sink.release(move mcp_wake_sink)
         std.sync.Channel.release(move cmd_ch)
         std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.release(move mcp_wake_ch)
         std.sync.Shared.release_mutex(move shared)
         return 2u8
     }
@@ -495,8 +535,8 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             let ctrl_mcp = mcp_ctrl.share()
             defer std.sync.Shared.release_mutex(move shared_mcp)
             defer std.sync.Shared.release_mutex(move cancel_mcp)
-            defer std.sync.Shared.release_mutex(move ctrl_mcp)
-            run_mcp_server_loop(shared_mcp, cancel_mcp, ctrl_mcp)
+            defer release_mcp_ctrl(move ctrl_mcp)
+            run_mcp_server_loop(shared_mcp, cancel_mcp, ctrl_mcp, mcp_wake_ch)
         }
 
         let icon_applied = false
@@ -506,10 +546,7 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
         let cur_hidden = ui_state.hidden_in_tray
         let last_probe_ms = monotonic_ms()
         let quit_requested = false
-        let ev_buf: Vec<ui.engine.HostEvent> = Vec.with_capacity<ui.engine.HostEvent>(32u64)
-        for _ in 0..32u64 {
-            ev_buf.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-        }
+        let ev_buf: Vec<ui.engine.HostEvent> = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
 
         while !scene.quit && !quit_requested {
             // Sync window title, theme, and tray visibility
@@ -556,11 +593,24 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             }
             step_and_present_with_aspect_fit(mut sh, mut scene, ui_state)
 
+            // Compute adaptive poll wait (wakes in < 1 ms on WM_NULL from worker/tray)
+            let poll_now_ms = monotonic_ms()
+            let poll_backend_ready = (ui_state.cur_ocr_backend is .Windows) || ui_state.paddle_installed
+            let wait_ms: u64 = if ui_state.busy || need_bring_to_front || (!ui_state.hidden_in_tray && (!icon_applied || !geom_restored)) {
+                16u64
+            } else if ui_state.ocr_enabled && ui_state.cur_ocr_missing && poll_backend_ready && poll_now_ms < ui_state.last_adj_change_ms + 450u64 {
+                50u64
+            } else if ui_state.hidden_in_tray {
+                2000u64
+            } else {
+                500u64
+            }
+
             // Poll host events (invoking `scan_studio_live_relayout_cb` synchronously on Win32 WM_SIZE)
             let (sh2, scene2, n_ev, did_live_resize, live_w, live_h) = live_poll_window(
                 move sh,
                 move scene,
-                30u64,
+                wait_ms,
                 ui_state.preview_w,
                 ui_state.preview_h,
                 mut ev_buf.items.slice_mut(0u64, 32u64),
@@ -570,6 +620,7 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             if did_live_resize && live_w > 0.0 && live_h > 0.0 {
                 ui_state.win_w = live_w
                 ui_state.win_h = live_h
+                last_geom = capture_window_geometry(last_geom)
                 scene.invalidate()
             }
 
@@ -577,8 +628,12 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             for ei in 0..n_ev {
                 let ev = ev_buf[ei]
                 if ev.kind == ui.engine.EV_QUIT {
+                    if !ui_state.hidden_in_tray {
+                        last_geom = capture_window_geometry(last_geom)
+                    }
                     save_window_geometry(profile, last_geom)
                     ui_state.hidden_in_tray = true
+                    ui_state.hovered_ocr_idx = .None
                     ui_state.hovered_ocr_word = ""
                     continue
                 }
@@ -588,6 +643,9 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                     if rw > 0.0 && rh > 0.0 {
                         ui_state.win_w = rw
                         ui_state.win_h = rh
+                        if !ui_state.hidden_in_tray {
+                            last_geom = capture_window_geometry(last_geom)
+                        }
                     }
                 }
                 let (drv, pump) = ui.engine.RouteDriver.begin_route(sh, ev, mut scene)
@@ -604,7 +662,10 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                         }
                         .On { msg } => {
                             let sink = ui.dispatch_prepare(mut scene)
-                            handle_ui_msg(mut ui_state, move msg, profile, export_dir, last_geom, shared, cancel_shared, mcp_ctrl, cmd_sink)
+                            let changed = handle_ui_msg(mut ui_state, move msg, profile, export_dir, mut last_geom, shared, cancel_shared, mcp_ctrl, mcp_wake_sink, cmd_sink)
+                            if changed {
+                                scene.invalidate()
+                            }
                             ui.dispatch_enqueue(mut scene, move sink)
                             pump = drv.after_on(mut scene)
                         }
@@ -613,7 +674,7 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                 route_done = true
             }
 
-            // Periodic 30ms tray poll, worker events, and progress tick
+            // Tray poll, external MCP epoch sync, worker events, and progress tick
             let tray_act = WinPlatform.tray_poll()
             if tray_act == 1i32 {
                 ui_state.hidden_in_tray = false
@@ -640,10 +701,21 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             }
 
             let now_ms = monotonic_ms()
-            if ui_state.busy {
-                std.sync.Shared.with_mutex(shared, { mut ss => session_tick_progress(mut ss, now_ms) })
+            let (cur_epoch, cur_busy): (u64, bool) = std.sync.Shared.with_mutex(shared, { ss => (ss.ui_epoch, ss.busy) })
+            if cur_epoch != ui_state.last_session_epoch || cur_busy != ui_state.busy {
                 sync_ui_from_session(mut ui_state, shared)
                 scene.invalidate()
+            }
+            if cur_busy {
+                let (next_pct, next_msg): (Option<u32>, str) = std.sync.Shared.with_mutex(shared, { mut ss =>
+                    session_tick_progress(mut ss, now_ms)
+                    (ss.progress_percent, ss.message.clone())
+                })
+                if next_pct != ui_state.progress_pct || next_msg != ui_state.status_msg {
+                    ui_state.progress_pct = next_pct
+                    ui_state.status_msg = next_msg
+                    scene.invalidate()
+                }
             }
 
             let got_bg_ev = false
@@ -654,20 +726,11 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                         match ev {
                             .Discovered { devices } => {
                                 ui_state.picker_searching = false
+                                ui_state.picker_auto_select = false
                                 ui_state.discovered = devices
                                 if ui_state.discovered.is_empty() {
                                     ui_state.picker_status = t(ui_state.lang, "NoDevicesFound")
-                                } else if ui_state.discovered.len() == 1u64 && ui_state.picker_auto_select {
-                                    let dev = ui_state.discovered[0u64].clone()
-                                    let _ = try save_device(profile, dev)
-                                    std.sync.Shared.with_mutex(shared, { mut ss =>
-                                        ss.device = .Some(dev)
-                                        ss.capabilities = .None
-                                        ss.status = .None
-                                    })
-                                    ui_state.picker_open = false
-                                    ui_state.picker_auto_select = false
-                                    let _ = cmd_sink.try_send(.Probe)
+                                    ui_state.picker_sel = .None
                                 } else {
                                     ui_state.picker_status = "${ui_state.discovered.len()} device(s) found."
                                     ui_state.picker_sel = .Some(0u64)
@@ -691,9 +754,10 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                 scene.invalidate()
             }
 
-            // Periodic 3000ms device & OS theme probe
-            if now_ms >= last_probe_ms + 3000u64 {
+            // Periodic 3000ms device & OS theme probe (paused while hidden in tray)
+            if !ui_state.hidden_in_tray && now_ms >= last_probe_ms + 3000u64 {
                 last_probe_ms = now_ms
+                last_geom = capture_window_geometry(last_geom)
                 let next_accent = WinPlatform.accent_rgb()
                 let next_dark = detect_dark_mode()
                 if next_accent != ui_state.accent_rgb || next_dark != ui_state.dark {
@@ -706,9 +770,10 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                 }
             }
 
-            // Auto-run local OCR on newly scanned/selected pages when enabled and ready.
+            // Auto-run local OCR on newly scanned/selected pages when enabled and ready (debounced 450 ms after slider edits).
             let backend_ready = (ui_state.cur_ocr_backend is .Windows) || ui_state.paddle_installed
-            if !ui_state.busy && ui_state.ocr_enabled && ui_state.cur_ocr_missing && backend_ready {
+            let adj_settled = now_ms >= ui_state.last_adj_change_ms + 450u64
+            if !ui_state.busy && ui_state.ocr_enabled && ui_state.cur_ocr_missing && backend_ready && adj_settled {
                 if ui_state.selected_page_id is .Some(sid) {
                     let b_tag = if ui_state.cur_ocr_backend is .Paddle { "paddle" } else { ui_state.cur_ocr_lang }
                     let req_key = "${sid}:${b_tag}:${ui_state.cur_brightness}:${ui_state.cur_contrast}:${ui_state.cur_saturation}"
@@ -730,16 +795,6 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             if !geom_restored && !ui_state.hidden_in_tray && WinPlatform.restore_window_rect(saved_geom.x, saved_geom.y, saved_geom.width, saved_geom.height, if saved_geom.maximized { 1i32 } else { 0i32 }) != 0i32 {
                 geom_restored = true
             }
-            if !ui_state.hidden_in_tray {
-                let gx: i32 = 0i32
-                let gy: i32 = 0i32
-                let gw: i32 = 0i32
-                let gh: i32 = 0i32
-                let gmax: i32 = 0i32
-                if WinPlatform.get_window_rect(mut gx, mut gy, mut gw, mut gh, mut gmax) != 0i32 {
-                    last_geom = WindowGeometry { x: gx, y: gy, width: gw, height: gh, maximized: gmax != 0i32 }
-                }
-            }
             let clip_opt = ui_state.pending_clipboard.clone()
             if clip_opt is .Some(clip_text) {
                 ui_state.pending_clipboard = .None
@@ -754,10 +809,18 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             }
         }
 
+        if !ui_state.hidden_in_tray {
+            last_geom = capture_window_geometry(last_geom)
+        }
         save_window_geometry(profile, last_geom)
 
         std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })
-        std.sync.Shared.with_mutex(mcp_ctrl, { mut c => c.shutdown = true })
+        std.sync.Shared.with_mutex(mcp_ctrl, { mut c =>
+            c.shutdown = true
+            if c.reactor_waker is .Some(w) { w.wake() }
+        })
+        let _ = mcp_wake_sink.try_send(1u8)
+        std.sync.Sink.close(mcp_wake_sink)
         let _ = cmd_sink.try_send(.Shutdown)
         std.sync.Sink.close(cmd_sink)
         let _ = std.tasks.Task.join_ok(move worker)
@@ -765,11 +828,13 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
     }
 
     std.sync.Shared.release_mutex(move cancel_shared)
-    std.sync.Shared.release_mutex(move mcp_ctrl)
+    release_mcp_ctrl(move mcp_ctrl)
     std.sync.Sink.release(move cmd_sink)
     std.sync.Sink.release(move ev_sink)
+    std.sync.Sink.release(move mcp_wake_sink)
     std.sync.Channel.release(move cmd_ch)
     std.sync.Channel.release(move ev_ch)
+    std.sync.Channel.release(move mcp_wake_ch)
     std.sync.Shared.release_mutex(move shared)
     0u8
 }
@@ -779,13 +844,15 @@ priv fn handle_ui_msg(
     move msg: UiMsg,
     profile: str,
     export_dir: str,
-    last_geom: WindowGeometry,
+    mut last_geom: WindowGeometry,
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     cancel_shared: std.sync.Shared<std.sync.Mutex<bool>>,
     mcp_ctrl: std.sync.Shared<std.sync.Mutex<McpControl>>,
+    mcp_wake_sink: std.sync.Sink<u8>,
     cmd_sink: std.sync.Sink<BgCmd>,
-) needs { std.sys.Fs, std.sys.Clock, WinPlatform } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, WinPlatform } {
     let need_sync = true
+    let should_invalidate = true
     match move msg {
         .SelectTab(i) => s.tab = i
         .OpenPicker => {
@@ -815,6 +882,7 @@ priv fn handle_ui_msg(
                     ss.device = .Some(dev)
                     ss.capabilities = .None
                     ss.status = .None
+                    session_bump_epoch(mut ss)
                 })
                 s.picker_open = false
                 let _ = cmd_sink.try_send(.Probe)
@@ -832,6 +900,7 @@ priv fn handle_ui_msg(
                         ss.device = .Some(dev)
                         ss.capabilities = .None
                         ss.status = .None
+                        session_bump_epoch(mut ss)
                     })
                     s.picker_open = false
                     let _ = cmd_sink.try_send(.Probe)
@@ -858,7 +927,10 @@ priv fn handle_ui_msg(
         }
         .CancelOp => {
             std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })
-            std.sync.Shared.with_mutex(shared, { mut ss => ss.message = t(ss.lang, "Canceled") })
+            std.sync.Shared.with_mutex(shared, { mut ss =>
+                ss.message = t(ss.lang, "Canceled")
+                session_bump_epoch(mut ss)
+            })
         }
         .SelectPage(i) => {
             if i < s.active_pages.len() {
@@ -872,6 +944,7 @@ priv fn handle_ui_msg(
                     if !ss.busy && doc_find_index(ss.doc, sid, false) is .Some(idx) {
                         ss.doc.pages[idx].rotation = (ss.doc.pages[idx].rotation + 90u32) % 360u32
                         doc_touch(mut ss.doc)
+                        session_bump_epoch(mut ss)
                     }
                 })
             }
@@ -888,6 +961,7 @@ priv fn handle_ui_msg(
                         ids[i - 1u64] = ids[i].clone()
                         ids[i] = tmp
                         let _ = try doc_reorder_active(mut ss.doc, ids.view_of())
+                        session_bump_epoch(mut ss)
                     }
                 })
             }
@@ -904,6 +978,7 @@ priv fn handle_ui_msg(
                         ids[i + 1u64] = ids[i].clone()
                         ids[i] = tmp
                         let _ = try doc_reorder_active(mut ss.doc, ids.view_of())
+                        session_bump_epoch(mut ss)
                     }
                 })
             }
@@ -913,6 +988,7 @@ priv fn handle_ui_msg(
                 std.sync.Shared.with_mutex(shared, { mut ss =>
                     if ss.busy { return }
                     let _ = try doc_remove_pages(mut ss.doc, [sid.clone()])
+                    session_bump_epoch(mut ss)
                 })
             }
         }
@@ -920,7 +996,11 @@ priv fn handle_ui_msg(
         .RestorePage(pid) => {
             let ok = std.sync.Shared.with_mutex(shared, { mut ss =>
                 if ss.busy { return false }
-                (try doc_restore_pages(mut ss.doc, [pid.clone()])).is_ok()
+                let restored = (try doc_restore_pages(mut ss.doc, [pid.clone()])).is_ok()
+                if restored {
+                    session_bump_epoch(mut ss)
+                }
+                restored
             })
             if ok {
                 s.showing_preview = false
@@ -932,11 +1012,12 @@ priv fn handle_ui_msg(
             if s.doc_dirty || !s.removed_pages.is_empty() {
                 if !confirm_dialog("Scan Studio", t(s.lang, "ConfirmDiscard")) {
                     sync_ui_from_session(mut s, shared)
-                    return
+                    return true
                 }
             }
             std.sync.Shared.with_mutex(shared, { mut ss =>
                 let _ = try session_new_document(mut ss, true)
+                session_bump_epoch(mut ss)
             })
             s.showing_preview = false
             s.selected_page_id = .None
@@ -948,15 +1029,28 @@ priv fn handle_ui_msg(
                 let _ = cmd_sink.try_send(.ExportPdf { path: path, include_ocr: s.ocr_enabled })
             }
         }
-        .SetBrightness(v) => update_page_adj(shared, s.selected_page_id, .Some(v.to_i64().to_i32()), .None, .None)
-        .SetContrast(v) => update_page_adj(shared, s.selected_page_id, .None, .Some(v.to_i64().to_i32()), .None)
-        .SetSaturation(v) => update_page_adj(shared, s.selected_page_id, .None, .None, .Some(v.to_i64().to_i32()))
-        .ResetCorrections => update_page_adj(shared, s.selected_page_id, .Some(0i32), .Some(0i32), .Some(0i32))
+        .SetBrightness(v) => {
+            update_page_adj(shared, s.selected_page_id, .Some(v.to_i64().to_i32()), .None, .None)
+            s.last_adj_change_ms = monotonic_ms()
+        }
+        .SetContrast(v) => {
+            update_page_adj(shared, s.selected_page_id, .None, .Some(v.to_i64().to_i32()), .None)
+            s.last_adj_change_ms = monotonic_ms()
+        }
+        .SetSaturation(v) => {
+            update_page_adj(shared, s.selected_page_id, .None, .None, .Some(v.to_i64().to_i32()))
+            s.last_adj_change_ms = monotonic_ms()
+        }
+        .ResetCorrections => {
+            update_page_adj(shared, s.selected_page_id, .Some(0i32), .Some(0i32), .Some(0i32))
+            s.last_adj_change_ms = monotonic_ms()
+        }
         .ToggleOcr => {
             std.sync.Shared.with_mutex(shared, { mut ss =>
                 if ss.busy { return }
                 ss.doc.ocr_enabled = !ss.doc.ocr_enabled
                 doc_touch(mut ss.doc)
+                session_bump_epoch(mut ss)
             })
         }
         .PickOcrBackend(i) => {
@@ -968,6 +1062,7 @@ priv fn handle_ui_msg(
                         ss.doc.pages[idx].ocr_backend = next_b
                         ss.doc.pages[idx].ocr = .None
                         doc_touch(mut ss.doc)
+                        session_bump_epoch(mut ss)
                     }
                 })
             }
@@ -981,6 +1076,7 @@ priv fn handle_ui_msg(
                         ss.doc.pages[idx].ocr_language = next_l
                         ss.doc.pages[idx].ocr = .None
                         doc_touch(mut ss.doc)
+                        session_bump_epoch(mut ss)
                     }
                 })
             }
@@ -1012,7 +1108,9 @@ priv fn handle_ui_msg(
                     c.enabled = s.mcp_settings.enabled
                     c.port = s.mcp_settings.port
                     c.bearer_token = s.mcp_settings.bearer_token.clone()
+                    if c.reactor_waker is .Some(w) { w.wake() }
                 })
+                let _ = mcp_wake_sink.try_send(1u8)
                 s.mcp_status = if s.mcp_settings.enabled { "MCP: http://127.0.0.1:${s.mcp_settings.port}/mcp" } else { t(s.lang, "McpStopped") }
             }
         }
@@ -1024,89 +1122,107 @@ priv fn handle_ui_msg(
         .ProbeTick => {}
         .PollTick => {}
         .HideToTray => {
+            if !s.hidden_in_tray {
+                last_geom = capture_window_geometry(last_geom)
+            }
             save_window_geometry(profile, last_geom)
             s.hidden_in_tray = true
+            s.hovered_ocr_idx = .None
             s.hovered_ocr_word = ""
             need_sync = false
         }
         .OcrHoverMove { x, y, rx, ry, rw, rh } => {
-            update_ocr_hover(mut s, shared, x, y, rx, ry, rw, rh)
+            should_invalidate = update_ocr_hover(mut s, x, y, rx, ry, rw, rh)
             need_sync = false
         }
         .OcrHoverLeave => {
+            let had = !s.hovered_ocr_word.is_empty()
+            s.hovered_ocr_idx = .None
             s.hovered_ocr_word = ""
+            should_invalidate = had
             need_sync = false
         }
     }
     if need_sync {
         sync_ui_from_session(mut s, shared)
     }
+    should_invalidate
 }
 
 priv fn update_ocr_hover(
     mut s: UiState,
-    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     lx: f32,
     ly: f32,
     rx: f32,
     ry: f32,
     rw: f32,
     rh: f32,
-) {
-    if s.hidden_in_tray || s.tab != 0u64 || s.picker_open || s.showing_preview || !s.ocr_enabled || rw <= 1.0 || rh <= 1.0 {
+) -> bool {
+    let prev_word = s.hovered_ocr_word.clone()
+    let prev_x = s.hover_x
+    let prev_y = s.hover_y
+    if s.hidden_in_tray || s.tab != 0u64 || s.picker_open || s.showing_preview || !s.ocr_enabled || rw <= 1.0 || rh <= 1.0 || s.selected_page_id is .None || s.cur_ocr_words.is_empty() {
+        s.hovered_ocr_idx = .None
         s.hovered_ocr_word = ""
-        return
-    }
-    let .Some(sid) = s.selected_page_id else {
-        s.hovered_ocr_word = ""
-        return
+        return prev_word != ""
     }
     if lx < 0.0 || lx > rw || ly < 0.0 || ly > rh {
+        s.hovered_ocr_idx = .None
         s.hovered_ocr_word = ""
-        return
+        return prev_word != ""
+    }
+    let pw = s.cur_pixel_w.to_f64()
+    let ph = s.cur_pixel_h.to_f64()
+    if pw <= 0.0 || ph <= 0.0 {
+        s.hovered_ocr_idx = .None
+        s.hovered_ocr_word = ""
+        return prev_word != ""
     }
     let nx = (lx / rw).to_f64()
     let ny = (ly / rh).to_f64()
-
-    let (hit, anchor_nx, anchor_ny): (str, f64, f64) = std.sync.Shared.with_mutex(shared, { ss =>
-        let .Some(idx) = doc_find_index(ss.doc, sid, false) else { return ("", 0.0, 0.0) }
-        let p = ss.doc.pages[idx]
-        let .Some(o) = p.ocr else { return ("", 0.0, 0.0) }
-        let pw = p.pixel_width.to_f64()
-        let ph = p.pixel_height.to_f64()
-        if pw <= 0.0 || ph <= 0.0 { return ("", 0.0, 0.0) }
-        let (ux, uy) = match p.rotation {
-            90u32 => (ny, 1.0 - nx)
-            180u32 => (1.0 - nx, 1.0 - ny)
-            270u32 => (1.0 - ny, nx)
-            _ => (nx, ny)
-        }
-        let px = ux * pw
-        let py = uy * ph
-        let pad = 6.0
-        for w in o.words {
-            if px >= w.bounds.x - pad && px <= w.bounds.x + w.bounds.width + pad &&
-               py >= w.bounds.y - pad && py <= w.bounds.y + w.bounds.height + pad {
-                let u0 = w.bounds.x / pw
-                let v0 = w.bounds.y / ph
-                let u1 = (w.bounds.x + w.bounds.width) / pw
-                let v1 = (w.bounds.y + w.bounds.height) / ph
-                let (dx0, dy0, dx1, _dy1) = match p.rotation {
-                    90u32 => (1.0 - v1, u0, 1.0 - v0, u1)
-                    180u32 => (1.0 - u1, 1.0 - v1, 1.0 - u0, 1.0 - v0)
-                    270u32 => (v0, 1.0 - u1, v1, 1.0 - u0)
-                    _ => (u0, v0, u1, v1)
-                }
-                return (w.text.clone(), (dx0 + dx1) * 0.5, dy0)
+    let (ux, uy) = match s.cur_rotation {
+        90u32 => (ny, 1.0 - nx)
+        180u32 => (1.0 - nx, 1.0 - ny)
+        270u32 => (1.0 - ny, nx)
+        _ => (nx, ny)
+    }
+    let px = ux * pw
+    let py = uy * ph
+    let pad = 6.0
+    let hit_idx: Option<u64> = .None
+    let hit_word = ""
+    let anchor_nx: f64 = 0.0
+    let anchor_ny: f64 = 0.0
+    for i in 0..s.cur_ocr_words.len() {
+        let w = s.cur_ocr_words[i]
+        if px >= w.bounds.x - pad && px <= w.bounds.x + w.bounds.width + pad &&
+           py >= w.bounds.y - pad && py <= w.bounds.y + w.bounds.height + pad {
+            let u0 = w.bounds.x / pw
+            let v0 = w.bounds.y / ph
+            let u1 = (w.bounds.x + w.bounds.width) / pw
+            let v1 = (w.bounds.y + w.bounds.height) / ph
+            let (dx0, dy0, dx1, _dy1) = match s.cur_rotation {
+                90u32 => (1.0 - v1, u0, 1.0 - v0, u1)
+                180u32 => (1.0 - u1, 1.0 - v1, 1.0 - u0, 1.0 - v0)
+                270u32 => (v0, 1.0 - u1, v1, 1.0 - u0)
+                _ => (u0, v0, u1, v1)
             }
+            hit_idx = .Some(i)
+            hit_word = w.text.clone()
+            anchor_nx = (dx0 + dx1) * 0.5
+            anchor_ny = dy0
+            break
         }
-        ("", 0.0, 0.0)
-    })
-    s.hovered_ocr_word = hit
+    }
+    s.hovered_ocr_idx = hit_idx
+    s.hovered_ocr_word = hit_word
     if !s.hovered_ocr_word.is_empty() {
         s.hover_x = rx + anchor_nx.to_f32() * rw
         s.hover_y = ry + anchor_ny.to_f32() * rh
     }
+    let dx = if s.hover_x > prev_x { s.hover_x - prev_x } else { prev_x - s.hover_x }
+    let dy = if s.hover_y > prev_y { s.hover_y - prev_y } else { prev_y - s.hover_y }
+    s.hovered_ocr_word != prev_word || (!s.hovered_ocr_word.is_empty() && (dx > 0.5 || dy > 0.5))
 }
 
 priv fn update_page_adj(
@@ -1130,6 +1246,7 @@ priv fn update_page_adj(
                 ss.doc.pages[idx].adjustments = next
                 ss.doc.pages[idx].ocr = .None
                 doc_touch(mut ss.doc)
+                session_bump_epoch(mut ss)
             }
         }
     })
@@ -1149,7 +1266,7 @@ pub fn main() -> u8 {
             }
         }
         if args.len() >= 2u64 && args[0u64] == "--paddle-test" {
-            return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+            return provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
                 run_cli_paddle_test(args[1u64])
             }
         }

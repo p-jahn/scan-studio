@@ -60,15 +60,17 @@ pub fn save_mcp_settings(profile_dir: str, s: LocalMcpSettings) needs { std.sys.
     }
     let path = std.path.join(profile_dir, "local-mcp.json")
     let encoded = std.json.encode<LocalMcpSettings>(s)
-    try { std.sys.write_text(path, encoded)? } catch {
+    try { atomic_write_text(path, encoded, true)? } catch {
         _ => fail McpSettingsError { message: "Failed to save local-mcp.json." }
     }
 }
 
 pub fn format_mcp_client_config(s: LocalMcpSettings, exe_path: str, stdio: bool) -> str {
     if stdio {
-        let escaped = exe_path.replace("\\", "\\\\")
-        "{\n  \"mcpServers\": {\n    \"scan-studio\": {\n      \"command\": \"${escaped}\",\n      \"args\": [\"--mcp-stdio\"]\n    }\n  }\n}"
+        let b = std.bytes.Bytes.new()
+        std.json.push_str_with(mut b, exe_path, std.json.PutStrOptions {})
+        let cmd_json = try { b.to_str()? } catch { _ => "\"\"" }
+        "{\n  \"mcpServers\": {\n    \"scan-studio\": {\n      \"command\": ${cmd_json},\n      \"args\": [\"--mcp-stdio\"]\n    }\n  }\n}"
     } else {
         "{\n  \"mcpServers\": {\n    \"scan-studio\": {\n      \"url\": \"http://127.0.0.1:${s.port}/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer ${s.bearer_token}\"\n      }\n    }\n  }\n}"
     }

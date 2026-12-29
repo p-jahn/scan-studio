@@ -22,7 +22,11 @@ pub struct DocError {
 }
 
 pub fn page_from_jpeg(id: str, move jpeg: Vec<u8>, dpi: u32, color_mode: str, default_lang: str) -> ScanPage fails { image.Error } {
-    let (preview, w, h) = decode_jpeg_with_fallback(jpeg.view_of(), 1200u32)?
+    let clean_jpeg = match patch_scanner_jpeg(jpeg.view_of()) {
+        .Some(p) => p
+        .None => jpeg
+    }
+    let (preview, w, h) = decode_jpeg_with_fallback(clean_jpeg.view_of(), 1200u32)?
     let mode = if color_mode == "Farbe" {
         "RGB24"
     } else if color_mode == "Graustufen" {
@@ -33,7 +37,7 @@ pub fn page_from_jpeg(id: str, move jpeg: Vec<u8>, dpi: u32, color_mode: str, de
     ScanPage {
         id: id.clone()
         number: 0u64
-        jpeg: move jpeg
+        jpeg: move clean_jpeg
         preview: preview
         pixel_width: w
         pixel_height: h
@@ -50,14 +54,29 @@ pub fn page_detail(p: ScanPage, lang: Lang) -> str {
     "${p.dpi} DPI · ${cm}${rot}${corr}"
 }
 
-pub fn page_display_rgba(p: ScanPage, show_ocr: bool) -> image.Image {
-    let adj = apply_adjustments_rgba(p.preview, p.adjustments)
-    if show_ocr {
-        if p.ocr is .Some(o) {
-            draw_ocr_boxes_rgba(mut adj, p.pixel_width, p.pixel_height, o.words.view_of())
-        }
+pub fn page_display_rgba_from_parts(
+    preview: image.Image,
+    pixel_width: u32,
+    pixel_height: u32,
+    adjustments: ImageAdjustments,
+    rotation: u32,
+    words: [RecognizedWord],
+    show_ocr: bool,
+) -> image.Image {
+    let adj = apply_adjustments_rgba(preview, adjustments)
+    if show_ocr && words.len > 0u64 {
+        draw_ocr_boxes_rgba(mut adj, pixel_width, pixel_height, words)
     }
-    rotate_rgba(adj, p.rotation)
+    rotate_rgba_owned(move adj, rotation)
+}
+
+pub fn page_display_rgba(p: ScanPage, show_ocr: bool) -> image.Image {
+    let empty_words: Vec<RecognizedWord> = []
+    if p.ocr is .Some(o) {
+        page_display_rgba_from_parts(p.preview, p.pixel_width, p.pixel_height, p.adjustments, p.rotation, o.words.view_of(), show_ocr)
+    } else {
+        page_display_rgba_from_parts(p.preview, p.pixel_width, p.pixel_height, p.adjustments, p.rotation, empty_words.view_of(), false)
+    }
 }
 
 priv fn blend_blue_px(mut pixels: Vec<u8>, idx: u64, border: bool) {
@@ -71,9 +90,9 @@ priv fn blend_blue_px(mut pixels: Vec<u8>, idx: u64, border: bool) {
         let r = pixels[idx].to_u64()
         let g = pixels[idx + 1u64].to_u64()
         let b = pixels[idx + 2u64].to_u64()
-        pixels[idx] = ((r * 80u64 + 30u64 * 20u64) / 100u64).to_u8()
-        pixels[idx + 1u64] = ((g * 80u64 + 144u64 * 20u64) / 100u64).to_u8()
-        pixels[idx + 2u64] = ((b * 80u64 + 255u64 * 20u64) / 100u64).to_u8()
+        pixels[idx] = ((r * 4u64 + 30u64) / 5u64).to_u8()
+        pixels[idx + 1u64] = ((g * 4u64 + 144u64) / 5u64).to_u8()
+        pixels[idx + 2u64] = ((b * 4u64 + 255u64) / 5u64).to_u8()
     }
 }
 
@@ -203,6 +222,19 @@ pub fn doc_restore_pages(mut d: ScanDocument, ids: [str]) fails { DocError } {
     doc_touch(mut d)
 }
 
+priv fn empty_placeholder_page() -> ScanPage {
+    ScanPage {
+        id: ""
+        number: 0u64
+        jpeg: []
+        preview: image.Image { w: 0u32, h: 0u32, pixels: [] }
+        pixel_width: 0u32
+        pixel_height: 0u32
+        dpi: 0u32
+        color_mode: ""
+    }
+}
+
 pub fn doc_reorder_active(mut d: ScanDocument, ids: [str]) fails { DocError } {
     let active_count = doc_active_count(d)
     if ids.len != active_count {
@@ -220,15 +252,19 @@ pub fn doc_reorder_active(mut d: ScanDocument, ids: [str]) fails { DocError } {
         seen.push(id.clone())
         ordered_indices.push(idx)
     }
-    // Rebuild active slots in-place while keeping removed pages at their original positions
-    let ordered_pages: Vec<ScanPage> = []
+    // Rebuild active slots in-place by moving pages (zero JPEG/RGBA buffer clones)
+    let ordered_pages: Vec<ScanPage> = Vec.with_capacity<ScanPage>(ordered_indices.len())
     for idx in ordered_indices {
-        ordered_pages.push(d.pages[idx].clone())
+        if (try d.pages.replace(idx, empty_placeholder_page())) is .Ok(page) {
+            ordered_pages.push(move page)
+        }
     }
     let next: u64 = 0u64
     for i in 0..d.pages.len() {
         if !d.pages[i].removed {
-            d.pages[i] = ordered_pages[next].clone()
+            if (try ordered_pages.replace(next, empty_placeholder_page())) is .Ok(page) {
+                let _ = try d.pages.replace(i, move page)
+            }
             next += 1u64
         }
     }
@@ -237,13 +273,15 @@ pub fn doc_reorder_active(mut d: ScanDocument, ids: [str]) fails { DocError } {
 }
 
 pub fn doc_mark_saved(mut d: ScanDocument) {
-    let kept: Vec<ScanPage> = []
+    let kept: Vec<ScanPage> = Vec.with_capacity<ScanPage>(d.pages.len())
     let had_removed = false
-    for p in d.pages {
-        if p.removed {
+    for i in 0..d.pages.len() {
+        if d.pages[i].removed {
             had_removed = true
         } else {
-            kept.push(p.clone())
+            if (try d.pages.replace(i, empty_placeholder_page())) is .Ok(page) {
+                kept.push(move page)
+            }
         }
     }
     d.pages = kept

@@ -55,15 +55,70 @@ test "mcp json-rpc handles initialize, tools/list, and document_list" {
         let dedup_resp = handle_mcp_json_rpc(shared, cancel, dedup_req.view_of())
         let .Some(dedup_s) = dedup_resp else { return }
         assert dedup_s.contains("page-99")
+
+        // Verify scan_start rejects requestId reuse with conflicting scan arguments
+        std.sync.Shared.with_mutex(shared, { mut s =>
+            s.scan_requests.push(ScanRequestCache {
+                request_id: "req-conflict"
+                signature: "doc-1:300:RGB24:true:false"
+                result_json: "{\"state\":\"completed\",\"result\":{\"documentId\":\"doc-1\",\"pageId\":\"page-100\",\"preview\":false}}"
+            })
+        })
+        let conflict_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scan_start","arguments":{"documentId":"doc-1","requestId":"req-conflict","dpi":150,"colorMode":"Grayscale8"}}}"#)
+        let conflict_resp = handle_mcp_json_rpc(shared, cancel, conflict_req.view_of())
+        let .Some(conflict_s) = conflict_resp else { return }
+        assert conflict_s.contains("\"isError\":true")
+        assert conflict_s.contains("request_conflict")
     }
 }
 
-test "mcp pdf_export path validation rejects traversal, UNC, device, and non-pdf paths" {
+test "mcp pdf_export path validation rejects traversal, UNC, device, ADS, DOS names, trailing dots/spaces, and control chars" {
     validate_pdf_export_path("C:\\Users\\Petru\\scans\\Scan-2026.pdf")?
     validate_pdf_export_path("D:/docs/report.PDF")?
+    validate_pdf_export_path("C:\\scans\\report..final.pdf")?
+    let norm = normalize_pdf_export_path("  C:\\scans\\report..final.pdf  ")?
+    assert norm == "C:\\scans\\report..final.pdf"
     assert (try validate_pdf_export_path("C:\\Users\\Petru\\..\\secret.pdf")).is_err()
     assert (try validate_pdf_export_path("\\\\evil-host\\share\\out.pdf")).is_err()
     assert (try validate_pdf_export_path("\\\\.\\COM1.pdf")).is_err()
     assert (try validate_pdf_export_path("C:\\Users\\Petru\\scans\\run.exe")).is_err()
     assert (try validate_pdf_export_path("relative\\file.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\scans\\evil.cmd:stream.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\scans\\COM1.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\scans\\con.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\COM9\\out.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\scans \\out.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\scans.\\out.pdf")).is_err()
+    assert (try validate_pdf_export_path("C:\\scans\\bad\nname.pdf")).is_err()
+}
+
+test "mcp http header auth enforces host, origin, and sha256 constant-time bearer token" {
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let port: u16 = 52743u16
+    let host: Option<str> = .Some("127.0.0.1:52743")
+    let origin: Option<str> = .Some("http://127.0.0.1:52743")
+    let good_bearer: Option<str> = .Some(tok.clone())
+
+    // Valid requests (with and without Origin)
+    assert verify_mcp_http_headers(host, .None, good_bearer, port, tok) is .None
+    assert verify_mcp_http_headers(host, origin, good_bearer, port, tok) is .None
+
+    // Missing or wrong Host -> 400
+    assert verify_mcp_http_headers(.None, .None, good_bearer, port, tok) is .Some(400u16)
+    assert verify_mcp_http_headers(.Some("evil.example:52743"), .None, good_bearer, port, tok) is .Some(400u16)
+    assert verify_mcp_http_headers(.Some("127.0.0.1:9999"), .None, good_bearer, port, tok) is .Some(400u16)
+
+    // Forbidden Origin -> 403
+    assert verify_mcp_http_headers(host, .Some("https://evil.example"), good_bearer, port, tok) is .Some(403u16)
+    assert verify_mcp_http_headers(host, .Some("http://127.0.0.1:9999"), good_bearer, port, tok) is .Some(403u16)
+
+    // Missing, wrong, or empty bearer token -> 401
+    assert verify_mcp_http_headers(host, .None, .None, port, tok) is .Some(401u16)
+    assert verify_mcp_http_headers(host, .None, .Some(""), port, tok) is .Some(401u16)
+    assert verify_mcp_http_headers(host, .None, .Some("wrong-token"), port, tok) is .Some(401u16)
+    assert verify_mcp_http_headers(host, .None, .Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), port, tok) is .Some(401u16)
+
+    // Empty configured bearer_token must still reject empty supplied token -> 401
+    assert verify_mcp_http_headers(host, .None, .Some(""), port, "") is .Some(401u16)
+    assert verify_mcp_http_headers(host, .None, .None, port, "") is .Some(401u16)
 }
