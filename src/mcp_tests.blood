@@ -32,6 +32,9 @@ test "mcp json-rpc handles initialize, tools/list, and document_list" {
         let .Some(list_s) = list_resp else { return }
         assert list_s.contains("scan_start")
         assert list_s.contains("pdf_export")
+        assert list_s.contains("\"documentId\"")
+        assert list_s.contains("\"expectedRevision\"")
+        assert list_s.contains("\"inputSchema\"")
 
         let doc_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"document_list","arguments":{}}}"#)
         let doc_resp = handle_mcp_json_rpc(shared, cancel, doc_req.view_of())

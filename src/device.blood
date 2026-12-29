@@ -2,8 +2,11 @@ namespace scan_studio
 
 @derive(std.Json, Eq, Show)
 pub struct PrinterDevice {
+    @std.Json(alias: "Name")
     pub name: str
+    @std.Json(alias: "Address")
     pub address: str
+    @std.Json(alias: "Uuid")
     pub uuid: Option<str> = .None
 }
 
@@ -52,14 +55,9 @@ pub fn load_device(profile_dir: str) -> Option<PrinterDevice> needs { std.sys.Fs
         if dec is .Ok(dev) {
             let norm = try normalize_address(dev.address)
             if norm is .Ok(addr) {
-                return .Some(PrinterDevice { name: dev.name, address: addr, uuid: dev.uuid })
+                let uuid: Option<str> = if dev.uuid is .Some(u) && !u.is_empty() { .Some(u) } else { .None }
+                return .Some(PrinterDevice { name: dev.name, address: addr, uuid: uuid })
             }
-        }
-        // Fallback for PascalCase device.json (`Name`, `Address`, `Uuid`).
-        let legacy = try { parse_legacy_device_json(raw)? } catch { std.json.Bad { .. } => return .None }
-        let norm2 = try normalize_address(legacy.address)
-        if norm2 is .Ok(addr) {
-            return .Some(PrinterDevice { name: legacy.name, address: addr, uuid: legacy.uuid })
         }
     }
     let txt_path = std.path.join(profile_dir, "printer.txt")
@@ -74,18 +72,6 @@ pub fn load_device(profile_dir: str) -> Option<PrinterDevice> needs { std.sys.Fs
         }
     }
     .None
-}
-
-priv fn parse_legacy_device_json(raw: str) -> PrinterDevice fails { std.json.Bad } {
-    let bytes = std.bytes.of_str(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let name = cur.field("Name")?.as_str()?
-    let address = cur.field("Address")?.as_str()?
-    let uuid: Option<str> = try {
-        let u = cur.field("Uuid")?.as_str()?
-        if u.is_empty() { .None } else { .Some(u) }
-    } catch { std.json.Bad { .. } => .None }
-    PrinterDevice { name: name, address: address, uuid: uuid }
 }
 
 pub fn save_device(profile_dir: str, device: PrinterDevice) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -114,10 +100,15 @@ pub fn default_export_dir() -> str needs { std.sys.Env } {
 
 @derive(std.Json, Copy, Eq, Show)
 pub struct WindowGeometry {
+    @std.Json(alias: "X")
     pub x: i32 = -32000i32
+    @std.Json(alias: "Y")
     pub y: i32 = -32000i32
+    @std.Json(alias: "Width")
     pub width: i32 = 1160i32
+    @std.Json(alias: "Height")
     pub height: i32 = 780i32
+    @std.Json(alias: "Maximized")
     pub maximized: bool = false
 }
 
@@ -129,15 +120,6 @@ pub fn load_window_geometry(profile_dir: str) -> WindowGeometry needs { std.sys.
         if g.width >= 640i32 && g.width <= 7680i32 && g.height >= 480i32 && g.height <= 4320i32 {
             return g
         }
-    }
-    // Also accept PascalCase window.json (`Width`, `Height`, `Maximized`).
-    let b = std.bytes.of_str(raw)
-    let c = std.json.Cursor.new(b.view_of())
-    let w = (try { c.field("Width")?.as_f64()? } catch { _ => 1160.0 }).to_i64().to_i32()
-    let h = (try { c.field("Height")?.as_f64()? } catch { _ => 780.0 }).to_i64().to_i32()
-    let max_b = try { c.field("Maximized")?.as_bool()? } catch { _ => false }
-    if w >= 640i32 && w <= 7680i32 && h >= 480i32 && h <= 4320i32 {
-        return WindowGeometry { width: w, height: h, maximized: max_b }
     }
     WindowGeometry {}
 }

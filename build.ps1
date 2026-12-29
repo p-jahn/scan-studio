@@ -55,7 +55,6 @@ try {
     & $blood build scan_studio.main -o .\dist\ScanStudio\ScanStudio.exe
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
-    Copy-Item .\assets\ScanStudio.ico .\dist\ScanStudio\ScanStudio.ico -Force
     Copy-Item .\LICENSE .\dist\ScanStudio\LICENSE -Force
     Copy-Item .\THIRD-PARTY-NOTICES.md .\dist\ScanStudio\THIRD-PARTY-NOTICES.md -Force
     Write-Host "Ready: $PSScriptRoot\dist\ScanStudio\ScanStudio.exe"

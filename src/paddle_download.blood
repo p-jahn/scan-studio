@@ -58,7 +58,7 @@ pub fn https_download_verified(url: str, expected_sha256: str) -> Vec<u8> needs 
         if !cur_url.starts_with("https://") {
             fail PaddleInstallError { message: "Refusing non-HTTPS download URL." }
         }
-        let req = http.ClientRequest.get(cur_url.clone())
+        let req = http.ClientRequest.get(cur_url)
             .with_timeout(http.ClientTimeout { connect_ms: 15_000u64, headers_ms: 30_000u64, total_ms: 300_000u64, idle_ms: 60_000u64 })
             .with_max_response_bytes(max_bytes)
         let resp = try { http.Client.open(req)? } catch {
@@ -80,7 +80,7 @@ pub fn https_download_verified(url: str, expected_sha256: str) -> Vec<u8> needs 
         }
 
         let hasher = std.crypto.Sha256.new()
-        let data: Vec<u8> = []
+        let data = std.bytes.Bytes.new()
         let total: u64 = 0u64
         loop {
             let chunk = try { http.Client.read_body(mut body, 65_536u64)? } catch {
@@ -96,7 +96,7 @@ pub fn https_download_verified(url: str, expected_sha256: str) -> Vec<u8> needs 
                     fail PaddleInstallError { message: "Download exceeded 256 MiB limit." }
                 }
                 hasher.update(chunk.data.view_of())
-                for b in chunk.data.view_of() { data.push(b) }
+                data.push_bytes(chunk.data.view_of())
             }
             if chunk.done { break }
         }
@@ -107,7 +107,7 @@ pub fn https_download_verified(url: str, expected_sha256: str) -> Vec<u8> needs 
         if !std.text.eq_ignore_ascii_case(got_hex, expected_sha256) {
             fail PaddleInstallError { message: "SHA-256 verification failed." }
         }
-        return data
+        return std.bytes.Bytes.into_vec(move data)
     }
     fail PaddleInstallError { message: "Too many HTTPS redirects." }
 }

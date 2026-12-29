@@ -134,10 +134,6 @@ pub fn doc_removed_count(d: ScanDocument) -> u64 {
     c
 }
 
-pub fn doc_has_content(d: ScanDocument) -> bool {
-    !d.pages.is_empty()
-}
-
 pub fn doc_renumber(mut d: ScanDocument) {
     let num: u64 = 1u64
     for i in 0..d.pages.len() {
@@ -267,14 +263,6 @@ pub fn doc_active_ids(d: ScanDocument) -> Vec<str> {
     let out: Vec<str> = []
     for p in d.pages {
         if !p.removed { out.push(p.id.clone()) }
-    }
-    out
-}
-
-pub fn doc_removed_ids(d: ScanDocument) -> Vec<str> {
-    let out: Vec<str> = []
-    for p in d.pages {
-        if p.removed { out.push(p.id.clone()) }
     }
     out
 }

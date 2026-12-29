@@ -109,7 +109,7 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
         { s, mut sh =>
             let spec = ui.app.WindowSpec {
                 kind: .Standard {
-                    initial_size: ui.app.Size { w: 1160.0, h: 780.0 }
+                    initial_size: ui.Size { w: 1160.0, h: 780.0 }
                     close: .Close
                     visible: true
                 }
@@ -478,7 +478,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                 let title = if s.doc_dirty { "Scan Studio •" } else { "Scan Studio" }
                 let spec = ui.app.WindowSpec {
                     kind: .Standard {
-                        initial_size: ui.app.Size { w: 1160.0, h: 780.0 }
+                        initial_size: ui.Size { w: 1160.0, h: 780.0 }
                         close: .Ask
                         visible: !s.hidden_in_tray
                     }
@@ -515,7 +515,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                     .UseDiscovered => {
                         if s.picker_sel is .Some(i) && i < s.discovered.len() {
                             let dev = s.discovered[i].clone()
-                            let _ = try save_device(profile, dev.clone())
+                            let _ = try save_device(profile, dev)
                             std.sync.Shared.with_mutex(shared, { mut ss =>
                                 ss.device = .Some(dev)
                                 ss.capabilities = .None
@@ -532,7 +532,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                         match try normalize_address(with_scheme) {
                             .Ok(addr) => {
                                 let dev = PrinterDevice { name: "", address: addr, uuid: .None }
-                                let _ = try save_device(profile, dev.clone())
+                                let _ = try save_device(profile, dev)
                                 std.sync.Shared.with_mutex(shared, { mut ss =>
                                     ss.device = .Some(dev)
                                     ss.capabilities = .None
@@ -766,7 +766,7 @@ priv fn run_gui(start_hidden: bool) -> u8 needs { std.sys.Host, WinPlatform, ui.
                                             s.picker_status = t(s.lang, "NoDevicesFound")
                                         } else if s.discovered.len() == 1u64 && s.picker_auto_select {
                                             let dev = s.discovered[0u64].clone()
-                                            let _ = try save_device(profile, dev.clone())
+                                            let _ = try save_device(profile, dev)
                                             std.sync.Shared.with_mutex(shared, { mut ss =>
                                                 ss.device = .Some(dev)
                                                 ss.capabilities = .None

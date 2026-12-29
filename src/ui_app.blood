@@ -391,6 +391,7 @@ pub fn draw_app(_win: WinId, s: UiState, mut v: ui.View<UiMsg>) {
                     s.status_msg
                 }
                 v.text("status_txt", status_line, muted_st)
+                v.describe_live_polite()
                 v.space()
                 if s.busy {
                     let frac = (s.progress_pct ?? 50u32).to_f32() / 100.0
@@ -529,6 +530,7 @@ priv fn draw_scan_tab(
                         let dw = s.preview_w.to_f32() * sc
                         let dh = s.preview_h.to_f32() * sc
                         v.image("scan_img", ui.Size { w: dw, h: dh }, img_id)
+                        v.describe_image(s.cur_title)
                         v.on_input({ move ev =>
                             match ev.kind {
                                 .Move => .Send(.OcrHoverMove { x: ev.x, y: ev.y, rx: ev.rect.x, ry: ev.rect.y, rw: ev.rect.w, rh: ev.rect.h })
@@ -632,7 +634,9 @@ priv fn draw_scan_tab(
 
                 v.row("page_btns", ui.Box { gap: 4.0 }) { mut v =>
                     ui.kit.button(mut v, "up_b", "↑", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !(idle && has_selected) }, theme, .MovePageUp)
+                    v.describe_label(if s.lang is .De { "Seite nach oben" } else { "Move page up" })
                     ui.kit.button(mut v, "dn_b", "↓", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !(idle && has_selected) }, theme, .MovePageDown)
+                    v.describe_label(if s.lang is .De { "Seite nach unten" } else { "Move page down" })
                     ui.kit.button(mut v, "del_b", t(s.lang, "Delete"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: !(idle && has_selected) }, theme, .DeletePage)
                 }
 

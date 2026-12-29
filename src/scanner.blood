@@ -66,11 +66,7 @@ priv fn http_get_text(url: str, timeout_ms: u64) -> str needs { http.Client } fa
 }
 
 priv fn try_http_get_text(url: str, timeout_ms: u64) -> Option<str> needs { http.Client } {
-    let r = try http_get_text(url, timeout_ms)
-    match r {
-        .Ok(s) => .Some(s)
-        .Err(_) => .None
-    }
+    (try http_get_text(url, timeout_ms)).ok()
 }
 
 priv fn ensure_http_ok(status: u16) fails { ScanError } {
@@ -257,7 +253,6 @@ priv fn parse_ink_xml(raw_xml: str, lang: Lang) -> str {
     sc.push(raw_bytes.view_of())
     sc.finish()
     let in_info = false
-    let cur_tag = ""
     let cur_text = std.bytes.Bytes.new()
     let code = ""
     let pct = ""
@@ -275,7 +270,6 @@ priv fn parse_ink_xml(raw_xml: str, lang: Lang) -> str {
                             code = ""
                             pct = ""
                         }
-                        cur_tag = local
                         cur_text.clear()
                     }
                     .Text => {

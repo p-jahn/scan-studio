@@ -466,21 +466,13 @@ static int g_icons_loaded = 0;
 int32_t scan_win_apply_icon(void) {
     if (!g_icons_loaded) {
         g_icons_loaded = 1;
-        wchar_t exe_path[MAX_PATH * 2];
-        DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 2 - 1);
-        if (n > 0 && n < MAX_PATH * 2 - 32) {
-            exe_path[n] = L'\0';
-            wchar_t *slash = wcsrchr(exe_path, L'\\');
-            if (slash) {
-                wcscpy(slash + 1, L"ScanStudio.ico");
-                int cx_big = GetSystemMetrics(SM_CXICON);
-                int cy_big = GetSystemMetrics(SM_CYICON);
-                int cx_sm  = GetSystemMetrics(SM_CXSMICON);
-                int cy_sm  = GetSystemMetrics(SM_CYSMICON);
-                g_cached_big_icon = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE);
-                g_cached_sm_icon  = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx_sm, cy_sm, LR_LOADFROMFILE);
-            }
-        }
+        HINSTANCE hinst = GetModuleHandleW(NULL);
+        int cx_big = GetSystemMetrics(SM_CXICON);
+        int cy_big = GetSystemMetrics(SM_CYICON);
+        int cx_sm  = GetSystemMetrics(SM_CXSMICON);
+        int cy_sm  = GetSystemMetrics(SM_CYSMICON);
+        g_cached_big_icon = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_big, cy_big, LR_DEFAULTCOLOR);
+        g_cached_sm_icon  = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_sm, cy_sm, LR_DEFAULTCOLOR);
     }
     if (!g_cached_big_icon && !g_cached_sm_icon) return 0;
 
@@ -591,19 +583,10 @@ static wchar_t g_tray_quit_lbl[128] = L"Quit";
 
 static HICON load_app_small_icon(int *out_owned) {
     *out_owned = 0;
-    wchar_t exe_path[MAX_PATH * 2];
-    DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 2 - 1);
-    if (n > 0 && n < MAX_PATH * 2 - 32) {
-        exe_path[n] = L'\0';
-        wchar_t *slash = wcsrchr(exe_path, L'\\');
-        if (slash) {
-            wcscpy(slash + 1, L"ScanStudio.ico");
-            int cx = GetSystemMetrics(SM_CXSMICON);
-            int cy = GetSystemMetrics(SM_CYSMICON);
-            HICON ico = (HICON)LoadImageW(NULL, exe_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE);
-            if (ico) { *out_owned = 1; return ico; }
-        }
-    }
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+    HICON ico = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (ico) { *out_owned = 1; return ico; }
     return LoadIconW(NULL, IDI_APPLICATION);
 }
 

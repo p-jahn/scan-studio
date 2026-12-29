@@ -2,8 +2,11 @@ namespace scan_studio
 
 @derive(std.Json, Eq, Show)
 pub struct LocalMcpSettings {
+    @std.Json(alias: "Enabled")
     pub enabled: bool = false
+    @std.Json(alias: "Port")
     pub port: u16 = 52743u16
+    @std.Json(alias: "BearerToken")
     pub bearer_token: str = ""
 }
 
@@ -47,21 +50,7 @@ pub fn load_mcp_settings(profile_dir: str) -> LocalMcpSettings needs { std.sys.F
         validate_mcp_settings(s)?
         return s
     }
-    // Also accept PascalCase local-mcp.json (`Enabled`, `Port`, `BearerToken`).
-    let legacy = try { parse_legacy_mcp_json(raw)? } catch {
-        _ => fail McpSettingsError { message: "Invalid local-mcp.json." }
-    }
-    validate_mcp_settings(legacy)?
-    legacy
-}
-
-priv fn parse_legacy_mcp_json(raw: str) -> LocalMcpSettings fails { std.json.Bad } {
-    let b = std.bytes.of_str(raw)
-    let c = std.json.Cursor.new(b.view_of())
-    let enabled = c.field("Enabled")?.as_bool()?
-    let port = c.field("Port")?.as_u64()?.to_u16()
-    let token = c.field("BearerToken")?.as_str()?
-    LocalMcpSettings { enabled: enabled, port: port, bearer_token: token }
+    fail McpSettingsError { message: "Invalid local-mcp.json." }
 }
 
 pub fn save_mcp_settings(profile_dir: str, s: LocalMcpSettings) needs { std.sys.Fs } fails { McpSettingsError } {

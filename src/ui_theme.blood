@@ -54,7 +54,7 @@ pub fn accent_tabs<Msg: std.Clone>(
     active: u64,
     pal: ui.Theme,
     accent: ui.Color,
-    pick: |u64| -> Msg,
+    pick: u64 -> Msg,
 ) {
     v.row(key, ui.Box { gap: 18.0, align: .Center }) { mut v =>
         for i in 0..labels.len {
@@ -100,6 +100,7 @@ pub fn accent_switch<Msg: std.Clone>(
         color: .Some(pal.text)
     })
     v.row(key, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.describe_label(label)
         v.on_click(move msg)
         v.text("lbl", label, lbl_st)
         v.space()
@@ -129,6 +130,7 @@ pub fn accent_progress<Msg>(
         bg: .Some(accent)
     })
     v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+        v.describe_range(clamped, 0.0, 1.0, false, false)
         v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
     }
 }
@@ -142,7 +144,7 @@ pub fn accent_slider<Msg: std.Clone>(
     pal: ui.Theme,
     accent: ui.Color,
     dark: bool,
-    on_change: |f32| -> Msg,
+    on_change: f32 -> Msg,
 ) {
     let width = spec.width
     let thumb_sz = 16.0
@@ -159,6 +161,8 @@ pub fn accent_slider<Msg: std.Clone>(
     let thumb_st = v.style(ui.Style { corners: .Circle, bg: .Some(thumb_bg), border_w: 1.0, border: .Some(pal.border) })
 
     v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 24.0 }, style: root_st }) { mut v =>
+        v.describe_label(label)
+        v.describe_range(clamped, spec.min, spec.max, !spec.disabled, true)
         if !spec.disabled {
             let action_st = v.style(ui.Style {
                 bg: .Some(ui.Color.clear())

@@ -70,43 +70,145 @@ priv fn document_info_json(s: SessionState) -> str {
     "{\"documentId\":${json_escape(s.doc.id)},\"revision\":${s.doc.revision},\"dirty\":${dirty_s},\"ocrEnabled\":${ocr_s},\"pages\":[${std.text.join(active_parts, ",")}],\"removedPages\":[${std.text.join(removed_parts, ",")}],\"exportDirectory\":${json_escape(s.export_dir)}}"
 }
 
+@derive(Copy, std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpEmptyArgs {}
+
+@derive(Copy, std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpDeviceStatusArgs {
+    pub refresh: Option<bool> = .None
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpDocIdArgs {
+    pub document_id: str
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpDocCreateArgs {
+    pub document_id: str
+    pub expected_revision: i64
+    pub discard: Option<bool> = .None
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpScanStartArgs {
+    pub document_id: str
+    pub request_id: str
+    pub dpi: Option<i64> = .None
+    pub color_mode: Option<str> = .None
+    pub a4: Option<bool> = .None
+    pub preview: Option<bool> = .None
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpPagesMutationArgs {
+    pub document_id: str
+    pub page_ids: Vec<str>
+    pub expected_revision: i64
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpPageAdjustArgs {
+    pub document_id: str
+    pub page_id: str
+    pub expected_revision: i64
+    pub brightness: Option<i64> = .None
+    pub contrast: Option<i64> = .None
+    pub saturation: Option<i64> = .None
+    pub rotation: Option<i64> = .None
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpPagePreviewArgs {
+    pub document_id: str
+    pub page_id: str
+    pub original: Option<bool> = .None
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpOcrConfigureArgs {
+    pub document_id: str
+    pub expected_revision: i64
+    pub enabled: Option<bool> = .None
+    pub backend: Option<str> = .None
+    pub language: Option<str> = .None
+    pub page_ids: Option<Vec<str>> = .None
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpOcrSearchArgs {
+    pub document_id: str
+    pub query: str
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpPdfExportArgs {
+    pub document_id: str
+    pub expected_revision: i64
+    pub path: Option<str> = .None
+    pub include_ocr: Option<bool> = .None
+    pub overwrite: Option<bool> = .None
+}
+
+priv fn push_tool_schema<T: std.JsonSchema>(mut b: std.bytes.Bytes, name: str, desc: str, first: bool) {
+    if !first { b.push_byte(',') }
+    b.push_str("{\"name\":")
+    b.push_str(json_escape(name))
+    b.push_str(",\"description\":")
+    b.push_str(json_escape(desc))
+    b.push_str(",\"inputSchema\":")
+    b.push_str(T.json_schema().encode())
+    b.push_byte('}')
+}
+
 priv fn mcp_tools_list_json() -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"device_get_status\",\"description\":\"Read configured device status and diagnostics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"refresh\":{\"type\":\"boolean\"}}}},")
-    b.push_str("{\"name\":\"device_get_capabilities\",\"description\":\"Read supported DPIs, color modes, and scan-bed dimensions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"document_list\",\"description\":\"List the shared current document ID and revision.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"document_get\",\"description\":\"Read active and removed pages, settings, and revision.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"}},\"required\":[\"documentId\"]}},")
-    b.push_str("{\"name\":\"document_create\",\"description\":\"Start a new shared document.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"discard\":{\"type\":\"boolean\"}},\"required\":[\"documentId\",\"expectedRevision\"]}},")
-    b.push_str("{\"name\":\"scan_start\",\"description\":\"Physically scan one sheet and append it to the document.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"requestId\":{\"type\":\"string\"},\"dpi\":{\"type\":\"integer\"},\"colorMode\":{\"type\":\"string\"},\"a4\":{\"type\":\"boolean\"},\"preview\":{\"type\":\"boolean\"}},\"required\":[\"documentId\",\"requestId\"]}},")
-    b.push_str("{\"name\":\"pages_delete\",\"description\":\"Move active pages to the recycle bin.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"pageIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"expectedRevision\":{\"type\":\"integer\"}},\"required\":[\"documentId\",\"pageIds\",\"expectedRevision\"]}},")
-    b.push_str("{\"name\":\"pages_restore\",\"description\":\"Restore removed pages from the recycle bin.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"pageIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"expectedRevision\":{\"type\":\"integer\"}},\"required\":[\"documentId\",\"pageIds\",\"expectedRevision\"]}},")
-    b.push_str("{\"name\":\"pages_reorder\",\"description\":\"Set PDF page order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"pageIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"expectedRevision\":{\"type\":\"integer\"}},\"required\":[\"documentId\",\"pageIds\",\"expectedRevision\"]}},")
-    b.push_str("{\"name\":\"page_adjust\",\"description\":\"Adjust brightness, contrast, saturation (-100..100), or rotation (0/90/180/270).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"pageId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"brightness\":{\"type\":\"integer\"},\"contrast\":{\"type\":\"integer\"},\"saturation\":{\"type\":\"integer\"},\"rotation\":{\"type\":\"integer\"}},\"required\":[\"documentId\",\"pageId\",\"expectedRevision\"]}},")
-    b.push_str("{\"name\":\"page_get_preview\",\"description\":\"Return an existing page as a JPEG preview image.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"pageId\":{\"type\":\"string\"},\"original\":{\"type\":\"boolean\"}},\"required\":[\"documentId\",\"pageId\"]}},")
-    b.push_str("{\"name\":\"ocr_configure\",\"description\":\"Enable/disable OCR and set page OCR backend (Windows or Paddle) and language (de-DE or en-US) for selected or all active pages.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"enabled\":{\"type\":\"boolean\"},\"backend\":{\"type\":\"string\"},\"language\":{\"type\":\"string\"},\"pageIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"documentId\",\"expectedRevision\"]}},")
-    b.push_str("{\"name\":\"ocr_run\",\"description\":\"Recognize text on active pages using the configured local OCR engine (Windows OCR or PaddleOCR).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"}},\"required\":[\"documentId\"]}},")
-    b.push_str("{\"name\":\"ocr_get_text\",\"description\":\"Read available OCR text and normalized word boxes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"}},\"required\":[\"documentId\"]}},")
-    b.push_str("{\"name\":\"ocr_search\",\"description\":\"Search available active-page OCR text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"documentId\",\"query\"]}},")
-    b.push_str("{\"name\":\"pdf_export\",\"description\":\"Export active pages to a PDF file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"documentId\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"includeOcr\":{\"type\":\"boolean\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"documentId\",\"expectedRevision\"]}}")
+    push_tool_schema<McpDeviceStatusArgs>(mut b, "device_get_status", "Read configured device status and diagnostics.", true)
+    push_tool_schema<McpEmptyArgs>(mut b, "device_get_capabilities", "Read supported DPIs, color modes, and scan-bed dimensions.", false)
+    push_tool_schema<McpEmptyArgs>(mut b, "document_list", "List the shared current document ID and revision.", false)
+    push_tool_schema<McpDocIdArgs>(mut b, "document_get", "Read active and removed pages, settings, and revision.", false)
+    push_tool_schema<McpDocCreateArgs>(mut b, "document_create", "Start a new shared document.", false)
+    push_tool_schema<McpScanStartArgs>(mut b, "scan_start", "Physically scan one sheet and append it to the document.", false)
+    push_tool_schema<McpPagesMutationArgs>(mut b, "pages_delete", "Move active pages to the recycle bin.", false)
+    push_tool_schema<McpPagesMutationArgs>(mut b, "pages_restore", "Restore removed pages from the recycle bin.", false)
+    push_tool_schema<McpPagesMutationArgs>(mut b, "pages_reorder", "Set PDF page order.", false)
+    push_tool_schema<McpPageAdjustArgs>(mut b, "page_adjust", "Adjust brightness, contrast, saturation (-100..100), or rotation (0/90/180/270).", false)
+    push_tool_schema<McpPagePreviewArgs>(mut b, "page_get_preview", "Return an existing page as a JPEG preview image.", false)
+    push_tool_schema<McpOcrConfigureArgs>(mut b, "ocr_configure", "Enable/disable OCR and set page OCR backend (Windows or Paddle) and language (de-DE or en-US) for selected or all active pages.", false)
+    push_tool_schema<McpDocIdArgs>(mut b, "ocr_run", "Recognize text on active pages using the configured local OCR engine (Windows OCR or PaddleOCR).", false)
+    push_tool_schema<McpDocIdArgs>(mut b, "ocr_get_text", "Read available OCR text and normalized word boxes.", false)
+    push_tool_schema<McpOcrSearchArgs>(mut b, "ocr_search", "Search available active-page OCR text.", false)
+    push_tool_schema<McpPdfExportArgs>(mut b, "pdf_export", "Export active pages to a PDF file.", false)
     b.push_str("]}")
     try { b.to_str()? } catch { _ => "{\"tools\":[]}" }
 }
 
 priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
-    try { .Some(c.field(key)?.as_str()?) } catch { _ => .None }
+    try { c.opt_str(key)? } catch { _ => .None }
 }
 
 priv fn cursor_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
-    try { .Some(c.field(key)?.as_bool()?) } catch { _ => .None }
+    try { c.opt_bool(key)? } catch { _ => .None }
 }
 
 priv fn cursor_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
-    try { .Some(c.field(key)?.as_i64()?) } catch { _ => .None }
+    try { c.opt_i64(key)? } catch { _ => .None }
 }
 
 priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
-    try { .Some(c.field(key)?.as_u64()?) } catch { _ => .None }
+    try { c.opt_u64(key)? } catch { _ => .None }
 }
 
 priv fn cursor_str_array(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
@@ -588,8 +690,7 @@ pub fn run_mcp_stdio_bridge(profile_dir: str) -> u8 needs { std.sys.Fs, std.sys.
                                 if tline.starts_with("data:") {
                                     let payload = tline[5..tline.len()].trim()
                                     if !payload.is_empty() {
-                                        let out = std.bytes.Bytes.new()
-                                        out.push_str(payload)
+                                        let out = std.text.into_bytes(move payload)
                                         out.push_byte('\n')
                                         let _ = try std.sys.Stdio.write_out(out.view_of())
                                     }
