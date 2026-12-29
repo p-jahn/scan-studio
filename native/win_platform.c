@@ -509,14 +509,18 @@ static BOOL CALLBACK find_main_win_cb(HWND hwnd, LPARAM lp) {
 
 int32_t scan_win_get_window_rect(int32_t *out_x, int32_t *out_y, int32_t *out_w, int32_t *out_h, int32_t *out_max) {
     if (!out_x || !out_y || !out_w || !out_h || !out_max) return 0;
-    FindWinCtx ctx = { GetCurrentProcessId(), NULL };
-    EnumWindows(find_main_win_cb, (LPARAM)&ctx);
-    if (!ctx.hwnd) return 0;
+    HWND hwnd = g_main_hwnd;
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
+        FindWinCtx ctx = { GetCurrentProcessId(), NULL };
+        EnumWindows(find_main_win_cb, (LPARAM)&ctx);
+        hwnd = ctx.hwnd;
+    }
+    if (!hwnd) return 0;
 
     WINDOWPLACEMENT wp;
     memset(&wp, 0, sizeof(wp));
     wp.length = sizeof(wp);
-    if (!GetWindowPlacement(ctx.hwnd, &wp)) return 0;
+    if (!GetWindowPlacement(hwnd, &wp)) return 0;
 
     int is_max = (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0;
     int is_min = (wp.showCmd == SW_SHOWMINIMIZED) ? 1 : 0;
@@ -525,7 +529,7 @@ int32_t scan_win_get_window_rect(int32_t *out_x, int32_t *out_y, int32_t *out_w,
     RECT nr = wp.rcNormalPosition;
     if (!is_max && !is_min) {
         RECT wr;
-        if (GetWindowRect(ctx.hwnd, &wr)) {
+        if (GetWindowRect(hwnd, &wr)) {
             nr = wr;
         }
     }

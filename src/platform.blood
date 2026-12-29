@@ -30,6 +30,9 @@ pub shareable extern service WinPlatform {
     fn exe_path(mut out: [u8]) -> i64 = "scan_win_exe_path"
     fn confirm(title: [u8], msg: [u8]) -> i32 = "scan_win_confirm"
     fn git_hash(mut out: [u8]) -> i64 = "scan_win_git_hash"
+    // WORKAROUND(anomalyco/blood#2591): address of our custom live-resize callback for `ui.poll_live`.
+    @c_symbol("scan_studio_live_relayout_cb")
+    fn live_relayout_sym() -> std.ffi.CFn<ui.LiveEventCAbi>
 }
 
 pub fn app_commit_hash() -> str needs { WinPlatform } {

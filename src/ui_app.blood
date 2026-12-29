@@ -71,6 +71,8 @@ pub struct UiState {
     pub dark: bool
     pub accent_rgb: u32 = 0x0078D4u32
     pub hidden_in_tray: bool = false
+    pub win_w: f32 = 1160.0
+    pub win_h: f32 = 780.0
     pub tab: u64 = 0u64
     pub selected_dpi_idx: u64 = 0u64
     pub selected_color_idx: u64 = 0u64
@@ -125,6 +127,7 @@ pub struct UiState {
     pub paddle_installed: bool = false
     pub paddle_downloading: bool = false
     pub paddle_error: str = ""
+    pub auto_ocr_sent_key: str = ""
 
     // GPU preview image handle
     pub preview_img: Option<ui.ImageId> = .None
@@ -403,8 +406,7 @@ pub fn draw_app(_win: WinId, s: UiState, mut v: ui.View<UiMsg>) {
 
         // Floating OCR word tooltip anchored above the hovered word (non-blocking overlay)
         if !s.picker_open && !s.hovered_ocr_word.is_empty() {
-            let win_w = v.width()
-            let tx = std.num.clamp<f32>(s.hover_x - 36.0, 12.0, std.num.max<f32>(12.0, win_w - 220.0))
+            let tx = std.num.clamp<f32>(s.hover_x - 36.0, 12.0, std.num.max<f32>(12.0, s.win_w - 220.0))
             let ty = std.num.max<f32>(8.0, s.hover_y - 34.0)
             let layer_st = v.style(ui.Style {
                 overlay: true
@@ -453,9 +455,11 @@ priv fn draw_scan_tab(
     let idle = !s.busy
     let can_scan = idle && s.connected
     let has_selected = s.selected_page_id is .Some(_) && !s.showing_preview
-    // Reading v.width()/v.height() triggers immediate live relayout while dragging the window edge.
-    let win_w = v.width()
-    let win_h = v.height()
+    // Avoid v.width()/v.height() here so `reads_viewport` stays false and live resize stays active.
+    let compact = s.win_w < 1020.0
+    let left_w: f32 = if compact { 205.0 } else { 235.0 }
+    let right_w: f32 = if compact { 215.0 } else { 245.0 }
+    let slider_w = std.num.clamp<f32>((s.win_w - left_w - right_w - 160.0) / 3.0, 88.0, 210.0)
     let frame_st = v.style(ui.Style {
         bg: .Some(pal.surface)
         radius: 8.0
@@ -468,24 +472,14 @@ priv fn draw_scan_tab(
     v.col("scan_tab", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         v.row("scan_cols", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
             // Left: Scan settings
-            v.col("left_panel", ui.Box { w: .Fixed { pt: 235.0 }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                v.text("set_hdr", t(s.lang, "ScanSettings"), heading_st)
-                v.text("dpi_lbl", t(s.lang, "ResolutionDpi"), muted_st)
-                v.col("dpi_grid", ui.Box { gap: 4.0 }) { mut v =>
-                    v.row("dpi_row_0", ui.Box { gap: 4.0 }) { mut v =>
-                        let end0 = std.num.min<u64>(3u64, s.caps_resolutions.len())
-                        for i in 0..end0 {
-                            let dpi = s.caps_resolutions[i]
-                            if i == s.selected_dpi_idx {
-                                accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, true, true, !can_scan, .PickDpi(i))
-                            } else {
-                                ui.kit.button(mut v, "dpi_${i}", "${dpi}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: !can_scan }, theme, .PickDpi(i))
-                            }
-                        }
-                    }
-                    if s.caps_resolutions.len() > 3u64 {
-                        v.row("dpi_row_1", ui.Box { gap: 4.0 }) { mut v =>
-                            for i in 3..s.caps_resolutions.len() {
+            v.col("left_panel", ui.Box { w: .Fixed { pt: left_w }, h: .Fill, style: card_st }) { mut v =>
+                v.scroll("left_scroll", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                    v.text("set_hdr", t(s.lang, "ScanSettings"), heading_st)
+                    v.text("dpi_lbl", t(s.lang, "ResolutionDpi"), muted_st)
+                    v.col("dpi_grid", ui.Box { gap: 4.0 }) { mut v =>
+                        v.row("dpi_row_0", ui.Box { gap: 4.0 }) { mut v =>
+                            let end0 = std.num.min<u64>(3u64, s.caps_resolutions.len())
+                            for i in 0..end0 {
                                 let dpi = s.caps_resolutions[i]
                                 if i == s.selected_dpi_idx {
                                     accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, true, true, !can_scan, .PickDpi(i))
@@ -494,21 +488,33 @@ priv fn draw_scan_tab(
                                 }
                             }
                         }
+                        if s.caps_resolutions.len() > 3u64 {
+                            v.row("dpi_row_1", ui.Box { gap: 4.0 }) { mut v =>
+                                for i in 3..s.caps_resolutions.len() {
+                                    let dpi = s.caps_resolutions[i]
+                                    if i == s.selected_dpi_idx {
+                                        accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, true, true, !can_scan, .PickDpi(i))
+                                    } else {
+                                        ui.kit.button(mut v, "dpi_${i}", "${dpi}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: !can_scan }, theme, .PickDpi(i))
+                                    }
+                                }
+                            }
+                        }
                     }
+                    v.text("col_lbl", t(s.lang, "ColorMode"), muted_st)
+                    let col_labels: [str; 2] = [t(s.lang, "Color"), t(s.lang, "Grayscale")]
+                    accent_segments(mut v, "col_seg", col_labels, s.selected_color_idx, pal) { i => .PickColor(i) }
+
+                    v.text("area_lbl", t(s.lang, "ScanArea"), muted_st)
+                    let area_labels: [str; 2] = ["A4", t(s.lang, "EntireGlass")]
+                    accent_segments(mut v, "area_seg", area_labels, s.selected_area_idx, pal) { i => .PickArea(i) }
+
+                    ui.kit.divider_h(mut v, "scan_div", theme)
+                    ui.kit.button(mut v, "preview_btn", t(s.lang, "Preview"), ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !can_scan }, theme, .StartPreview)
+                    accent_button(mut v, "scan_btn", t(s.lang, "ScanPage"), accent, accent_fg, true, false, !can_scan, .StartScan)
+                    v.text("prev_hint", t(s.lang, "PreviewHintDefault"), muted_st)
+                    v.text("plat_hint", t(s.lang, "PlatenHint"), muted_st)
                 }
-                v.text("col_lbl", t(s.lang, "ColorMode"), muted_st)
-                let col_labels: [str; 2] = [t(s.lang, "Color"), t(s.lang, "Grayscale")]
-                ui.kit.segments(mut v, "col_seg", col_labels, s.selected_color_idx, 205.0, theme) { i => .PickColor(i) }
-
-                v.text("area_lbl", t(s.lang, "ScanArea"), muted_st)
-                let area_labels: [str; 2] = ["A4", t(s.lang, "EntireGlass")]
-                ui.kit.segments(mut v, "area_seg", area_labels, s.selected_area_idx, 205.0, theme) { i => .PickArea(i) }
-
-                ui.kit.divider_h(mut v, "scan_div", theme)
-                ui.kit.button(mut v, "preview_btn", t(s.lang, "Preview"), ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !can_scan }, theme, .StartPreview)
-                accent_button(mut v, "scan_btn", t(s.lang, "ScanPage"), accent, accent_fg, true, false, !can_scan, .StartScan)
-                v.text("prev_hint", t(s.lang, "PreviewHintDefault"), muted_st)
-                v.text("plat_hint", t(s.lang, "PlatenHint"), muted_st)
             }
 
             // Center: Preview + Image Corrections
@@ -522,8 +528,10 @@ priv fn draw_scan_tab(
                 // Preview frame (clipped so image never overflows its container)
                 v.col("prev_frame", ui.Box { h: .Fill, align: .Center, justify: .Center, style: frame_st }) { mut v =>
                     if s.preview_img is .Some(img_id) && s.preview_w > 0u32 && s.preview_h > 0u32 {
-                        let max_w = std.num.max<f32>(200.0, win_w - 235.0 - 245.0 - 116.0)
-                        let max_h = std.num.max<f32>(180.0, win_h - 460.0)
+                        // WORKAROUND(anomalyco/blood#2591): Initial estimate; `aspect_fit_images_in_decl`
+                        // in `src/live_window.blood` refits this node to `prev_frame` live at 60 fps.
+                        let max_w = std.num.max<f32>(120.0, s.win_w - left_w - right_w - 116.0)
+                        let max_h = std.num.max<f32>(120.0, s.win_h - 460.0)
                         let sx = max_w / s.preview_w.to_f32()
                         let sy = max_h / s.preview_h.to_f32()
                         let sc = if sx < sy { sx } else { sy }
@@ -555,35 +563,35 @@ priv fn draw_scan_tab(
                         let neutral = s.cur_brightness == 0i32 && s.cur_contrast == 0i32 && s.cur_saturation == 0i32
                         ui.kit.button(mut v, "reset_corr", t(s.lang, "Reset"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !(idle && has_selected && !neutral) }, theme, .ResetCorrections)
                     }
-                    v.row("sliders", ui.Box { gap: 14.0 }) { mut v =>
+                    v.row("sliders", ui.Box { gap: 12.0 }) { mut v =>
                         let dis = !(idle && has_selected)
                         v.col("bri_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                             v.text("bri_l", "${t(s.lang, "Brightness")} · ${s.cur_brightness}", muted_st)
-                            accent_slider(mut v, "bri_s", t(s.lang, "Brightness"), s.cur_brightness.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: 150.0, disabled: dis }, pal, accent, s.dark) { val => .SetBrightness(val) }
+                            accent_slider(mut v, "bri_s", t(s.lang, "Brightness"), s.cur_brightness.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: slider_w, disabled: dis }, pal, accent, s.dark) { val => .SetBrightness(val) }
                         }
                         v.col("con_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                             v.text("con_l", "${t(s.lang, "Contrast")} · ${s.cur_contrast}", muted_st)
-                            accent_slider(mut v, "con_s", t(s.lang, "Contrast"), s.cur_contrast.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: 150.0, disabled: dis }, pal, accent, s.dark) { val => .SetContrast(val) }
+                            accent_slider(mut v, "con_s", t(s.lang, "Contrast"), s.cur_contrast.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: slider_w, disabled: dis }, pal, accent, s.dark) { val => .SetContrast(val) }
                         }
                         v.col("sat_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                             v.text("sat_l", "${t(s.lang, "Saturation")} · ${s.cur_saturation}", muted_st)
-                            accent_slider(mut v, "sat_s", t(s.lang, "Saturation"), s.cur_saturation.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: 150.0, disabled: dis || !s.cur_is_color }, pal, accent, s.dark) { val => .SetSaturation(val) }
+                            accent_slider(mut v, "sat_s", t(s.lang, "Saturation"), s.cur_saturation.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: slider_w, disabled: dis || !s.cur_is_color }, pal, accent, s.dark) { val => .SetSaturation(val) }
                         }
                     }
                 }
             }
 
             // Right: OCR & Page List
-            v.col("right_panel", ui.Box { w: .Fixed { pt: 245.0 }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.col("right_panel", ui.Box { w: .Fixed { pt: right_w }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
                 accent_switch(mut v, "ocr_sw", t(s.lang, "OcrEnabled"), s.ocr_enabled, pal, accent, .ToggleOcr)
                 if s.ocr_enabled {
                     let eng_idx: u64 = if s.cur_ocr_backend is .Paddle { 1u64 } else { 0u64 }
                     let eng_labels: [str; 2] = ["Windows OCR", "PaddleOCR"]
-                    ui.kit.segments(mut v, "ocr_eng", eng_labels, eng_idx, 215.0, theme) { i => .PickOcrBackend(i) }
+                    accent_segments(mut v, "ocr_eng", eng_labels, eng_idx, pal) { i => .PickOcrBackend(i) }
                     if s.cur_ocr_backend is .Windows {
                         let lang_idx: u64 = if s.cur_ocr_lang == "de-DE" { 0u64 } else { 1u64 }
                         let lang_labels: [str; 2] = ["de-DE", "en-US"]
-                        ui.kit.segments(mut v, "ocr_lang", lang_labels, lang_idx, 215.0, theme) { i => .PickOcrLang(i) }
+                        accent_segments(mut v, "ocr_lang", lang_labels, lang_idx, pal) { i => .PickOcrLang(i) }
                     } else if !s.paddle_installed {
                         let consent_txt = if s.lang is .De {
                             "Benötigt onnxruntime.dll (Microsoft GitHub, MIT) + PP-OCRv5 Modelle (NuGet RapidOcrNet 4.2.0, Apache-2.0), ~17 MB Download, SHA-256 geprüft, lokal unter %LOCALAPPDATA%\\ScanStudio\\paddleocr."
@@ -677,25 +685,27 @@ priv fn draw_diagnostics_tab(
     card_st: ui.StyleId,
 ) {
     let _ = theme
-    v.col("diag_tab", ui.Box { h: .Fill, gap: 12.0, style: card_st }) { mut v =>
-        v.text("diag_hdr", t(s.lang, "DeviceConnection"), heading_st)
-        let conn_desc = if s.connected { t(s.lang, "DeviceReachable") } else if s.has_device { s.conn_error } else { t(s.lang, "NoDevice") }
-        v.text("d_conn_l", t(s.lang, "Connection"), muted_st)
-        v.text("d_conn_v", conn_desc, ui.StyleId.none())
-        v.text("d_addr_l", t(s.lang, "DeviceAddress"), muted_st)
-        v.text("d_addr_v", s.device_addr, ui.StyleId.none())
-        v.text("d_prn_l", t(s.lang, "Printer"), muted_st)
-        v.text("d_prn_v", s.printer_status, ui.StyleId.none())
-        v.text("d_scn_l", t(s.lang, "Scanner"), muted_st)
-        v.text("d_scn_v", s.scanner_status, ui.StyleId.none())
-        v.text("d_ink_l", t(s.lang, "InkLevels"), muted_st)
-        v.text("d_ink_v", s.ink_status, ui.StyleId.none())
-        v.text("d_cal_l", t(s.lang, "Calibration"), muted_st)
-        v.text("d_cal_v", s.cal_status, ui.StyleId.none())
-        v.text("d_cap_l", t(s.lang, "Capabilities"), muted_st)
-        v.text("d_cap_v", s.caps_summary, ui.StyleId.none())
-        accent_button(mut v, "refresh_st", t(s.lang, "RefreshStatus"), accent, accent_fg, false, false, !(!s.busy && s.connected), .RefreshStatus)
-        v.text("diag_ro", t(s.lang, "ReadOnlyDiagnostics"), muted_st)
+    v.col("diag_tab", ui.Box { h: .Fill, style: card_st }) { mut v =>
+        v.scroll("diag_scroll", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.text("diag_hdr", t(s.lang, "DeviceConnection"), heading_st)
+            let conn_desc = if s.connected { t(s.lang, "DeviceReachable") } else if s.has_device { s.conn_error } else { t(s.lang, "NoDevice") }
+            v.text("d_conn_l", t(s.lang, "Connection"), muted_st)
+            v.text("d_conn_v", conn_desc, ui.StyleId.none())
+            v.text("d_addr_l", t(s.lang, "DeviceAddress"), muted_st)
+            v.text("d_addr_v", s.device_addr, ui.StyleId.none())
+            v.text("d_prn_l", t(s.lang, "Printer"), muted_st)
+            v.text("d_prn_v", s.printer_status, ui.StyleId.none())
+            v.text("d_scn_l", t(s.lang, "Scanner"), muted_st)
+            v.text("d_scn_v", s.scanner_status, ui.StyleId.none())
+            v.text("d_ink_l", t(s.lang, "InkLevels"), muted_st)
+            v.text("d_ink_v", s.ink_status, ui.StyleId.none())
+            v.text("d_cal_l", t(s.lang, "Calibration"), muted_st)
+            v.text("d_cal_v", s.cal_status, ui.StyleId.none())
+            v.text("d_cap_l", t(s.lang, "Capabilities"), muted_st)
+            v.text("d_cap_v", s.caps_summary, ui.StyleId.none())
+            accent_button(mut v, "refresh_st", t(s.lang, "RefreshStatus"), accent, accent_fg, false, false, !(!s.busy && s.connected), .RefreshStatus)
+            v.text("diag_ro", t(s.lang, "ReadOnlyDiagnostics"), muted_st)
+        }
     }
 }
 
@@ -710,16 +720,20 @@ priv fn draw_mcp_tab(
     muted_st: ui.StyleId,
     card_st: ui.StyleId,
 ) {
-    v.col("mcp_tab", ui.Box { h: .Fill, gap: 14.0, style: card_st }) { mut v =>
-        v.text("mcp_hdr", t(s.lang, "AutomationTab"), heading_st)
-        v.text("bg_hint", t(s.lang, "BackgroundHint"), muted_st)
-        ui.kit.divider_h(mut v, "mcp_div", theme)
-        accent_switch(mut v, "mcp_sw", t(s.lang, "McpEnabled"), s.mcp_settings.enabled, pal, accent, .ToggleMcp)
-        v.text("mcp_priv", t(s.lang, "McpPrivacy"), muted_st)
-        v.text("mcp_st", s.mcp_status, ui.StyleId.none())
-        let tr_labels: [str; 2] = ["Streamable HTTP", "stdio"]
-        ui.kit.segments(mut v, "mcp_tr", tr_labels, s.mcp_transport_idx, 280.0, theme) { i => .PickMcpTransport(i) }
-        accent_button(mut v, "mcp_copy", t(s.lang, "McpCopy"), accent, accent_fg, false, false, !s.mcp_settings.enabled, .CopyMcpConfig)
+    v.col("mcp_tab", ui.Box { h: .Fill, style: card_st }) { mut v =>
+        v.scroll("mcp_scroll", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            v.text("mcp_hdr", t(s.lang, "AutomationTab"), heading_st)
+            v.text("bg_hint", t(s.lang, "BackgroundHint"), muted_st)
+            ui.kit.divider_h(mut v, "mcp_div", theme)
+            accent_switch(mut v, "mcp_sw", t(s.lang, "McpEnabled"), s.mcp_settings.enabled, pal, accent, .ToggleMcp)
+            v.text("mcp_priv", t(s.lang, "McpPrivacy"), muted_st)
+            v.text("mcp_st", s.mcp_status, ui.StyleId.none())
+            let tr_labels: [str; 2] = ["Streamable HTTP", "stdio"]
+            v.row("mcp_tr_wrap", ui.Box { w: .Fill, max_w: 320.0 }) { mut v =>
+                accent_segments(mut v, "mcp_tr", tr_labels, s.mcp_transport_idx, pal) { i => .PickMcpTransport(i) }
+            }
+            accent_button(mut v, "mcp_copy", t(s.lang, "McpCopy"), accent, accent_fg, false, false, !s.mcp_settings.enabled, .CopyMcpConfig)
+        }
     }
 }
 
@@ -736,6 +750,7 @@ priv fn draw_device_picker_overlay(
     let backdrop = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55))
         overlay: true
+        pad: ui.Insets.all(20.0)
     })
     let modal = v.style(ui.Style {
         bg: .Some(pal.surface)
@@ -745,7 +760,7 @@ priv fn draw_device_picker_overlay(
         pad: ui.Insets.all(20.0)
     })
     v.col("picker_backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
-        v.col("picker_modal", ui.Box { w: .Fixed { pt: 480.0 }, gap: 12.0, style: modal }) { mut v =>
+        v.col("picker_modal", ui.Box { w: .Fill, max_w: 480.0, max_h: 560.0, gap: 12.0, style: modal }) { mut v =>
             v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePicker)
             v.row("p_hdr", ui.Box { align: .Center }) { mut v =>
                 v.text("p_title", t(s.lang, "YourDevice"), heading_st)
@@ -753,7 +768,7 @@ priv fn draw_device_picker_overlay(
                 ui.kit.button(mut v, "p_close", t(s.lang, "Close"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ClosePicker)
             }
             v.text("p_stat", s.picker_status, muted_st)
-            v.col("p_list", ui.Box { gap: 4.0 }) { mut v =>
+            v.scroll("p_list", ui.Box { max_h: 220.0, gap: 4.0 }) { mut v =>
                 for i in 0..s.discovered.len() {
                     let dev = s.discovered[i]
                     let is_sel = if s.picker_sel is .Some(si) { si == i } else { false }

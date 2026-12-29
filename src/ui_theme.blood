@@ -47,6 +47,42 @@ pub fn accent_button<Msg: std.Clone>(
     }
 }
 
+pub fn accent_segments<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    active: u64,
+    pal: ui.Theme,
+    pick: u64 -> Msg,
+) {
+    let outer_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(2.0)
+    })
+    v.row(key, ui.Box { w: .Fill, gap: 2.0, align: .Center, style: outer_st }) { mut v =>
+        for i in 0..labels.len {
+            let is_act = i == active
+            let seg_st = v.style(ui.Style {
+                bg: .Some(if is_act { pal.surface } else { ui.Color.clear() })
+                hover_bg: .Some(if is_act { pal.surface } else { pal.border })
+                radius: 4.0
+                pad: ui.Insets.xy(6.0, 5.0)
+            })
+            let txt_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, if is_act { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                color: .Some(if is_act { pal.text } else { pal.muted })
+            })
+            v.row_ix(i, ui.Box { w: .Fill, align: .Center, justify: .Center, style: seg_st }) { mut v =>
+                v.on_click(pick(i))
+                v.text("lbl", labels[i], txt_st)
+            }
+        }
+    }
+}
+
 pub fn accent_tabs<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     key: str,

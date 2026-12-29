@@ -1,0 +1,249 @@
+namespace scan_studio
+
+// WORKAROUND(anomalyco/blood#2591):
+// `ui.View.image` currently only accepts a fixed `ui.Size`, and reading `v.width()` / `v.height()`
+// inside `draw()` sets `reads_viewport = true`, which disables `pkg/ui`'s zero-`draw` live resize
+// (`blood_ui_live_relayout_cb`) for the entire window.
+//
+// Until `ui.View.image_fit` lands upstream (anomalyco/blood#2591), this file provides a thin
+// single-window `ui.Window` + `ui.Scene` live-resize callback (`scan_studio_live_relayout_cb`)
+// using 100% upstream `pkg/ui` APIs. On every Win32 `EV_RESIZE` frame mid-drag, it lays out the
+// scene, reads the preview frame's exact laid-out rect, updates the `scan_img` node's `decl.w`/`h`
+// to aspect-fit, re-lays out, and presents synchronously at 60 fps.
+//
+// Removal plan once #2591 lands:
+//   1. Replace `v.image("scan_img", ...)` with `v.image_fit(...)` in `src/ui_app.blood`.
+//   2. Delete this file (`src/live_window.blood`).
+//   3. Remove `live_relayout_sym` from `WinPlatform` (`src/platform.blood`) and
+//      `"scan_studio_live_relayout_cb"` from `package.blood`.
+//   4. Switch `run_gui` in `src/main.blood` back to `ui.app.Runner`.
+
+/// Aspect-fits every image node in `decl.images` to its parent container's laid-out inner rect.
+/// Returns `true` if any image node's `Fixed` size changed by more than `0.5` pt.
+pub fn aspect_fit_images_in_decl(
+    mut decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    img_w: u32,
+    img_h: u32,
+) -> bool {
+    if img_w == 0u32 || img_h == 0u32 || decl.images.is_empty() {
+        return false
+    }
+    let iw = img_w.to_f32()
+    let ih = img_h.to_f32()
+    let changed = false
+    for im in decl.images {
+        let ni = im.node.to_u64()
+        if ni >= decl.len() || ni >= decl.parent.len() { continue }
+        let pi = decl.parent[ni].to_u64()
+        if pi >= laid.target.len() || pi >= decl.style.len() { continue }
+        let pr = laid.target[pi]
+        let st_ix = decl.style[pi].to_u64()
+        let pad_x: f32 = 26.0
+        let pad_y: f32 = 26.0
+        if st_ix < decl.styles.len() {
+            let st = decl.styles[st_ix]
+            let bw = if st.border_w > 0.0 { st.border_w * 2.0 } else { 0.0 }
+            pad_x = st.pad.left + st.pad.right + bw
+            pad_y = st.pad.top + st.pad.bottom + bw
+        }
+        let avail_w = std.num.max<f32>(32.0, pr.w - pad_x)
+        let avail_h = std.num.max<f32>(32.0, pr.h - pad_y)
+        let sx = avail_w / iw
+        let sy = avail_h / ih
+        let sc = if sx < sy { sx } else { sy }
+        let dw = std.num.max<f32>(16.0, iw * sc)
+        let dh = std.num.max<f32>(16.0, ih * sc)
+
+        let old_w: f32 = match decl.w[ni] {
+            .Fixed { pt } => pt
+            _ => 0.0
+        }
+        let old_h: f32 = match decl.h[ni] {
+            .Fixed { pt } => pt
+            _ => 0.0
+        }
+        let diff_w = if dw > old_w { dw - old_w } else { old_w - dw }
+        let diff_h = if dh > old_h { dh - old_h } else { old_h - dh }
+        if diff_w > 0.5 || diff_h > 0.5 {
+            decl.w[ni] = .Fixed { pt: dw }
+            decl.h[ni] = .Fixed { pt: dh }
+            changed = true
+        }
+    }
+    changed
+}
+
+priv struct ScanLiveBox {
+    sh: ui.Window
+    scene: ui.Scene<UiMsg>
+    img_w: u32
+    img_h: u32
+    resized: bool = false
+    last_vw: f32 = 0.0
+    last_vh: f32 = 0.0
+}
+
+// WORKAROUND(anomalyco/blood#2591): Custom `ui.poll_live` callback invoked on Win32 `WM_SIZE`
+// during modal edge drags. Re-lays out the entire UI + aspect-fits `scan_img` at 60 fps.
+@c_fn("scan_studio_live_relayout_cb")
+pub fn scan_studio_live_relayout_cb(
+    target_host: u64,
+    modal_ev: ui.engine.HostEvent,
+    box_id: u64,
+) -> u64 needs { ui.WindowHost } {
+    if box_id == 0u64 || target_host == 0u64 || modal_ev.kind != ui.engine.EV_RESIZE {
+        return 0u64
+    }
+    let st: ScanLiveBox = std.hot.box_take<ScanLiveBox>(box_id)
+    let handled: u64 = 0u64
+    if st.sh.host_handle() == target_host && st.scene.slab.v.decl.len() > 0u64 {
+        let rw = ui.nonneg_f32(modal_ev.a.to_f32() / 16.0)
+        let rh = ui.nonneg_f32(modal_ev.b.to_f32() / 16.0)
+        if rw > 0.0 && rh > 0.0 {
+            if modal_ev.t_ns > st.scene.now_ns { st.scene.now_ns = modal_ev.t_ns }
+            st.resized = true
+            st.last_vw = rw
+            st.last_vh = rh
+            st.scene.slab.v.vw = rw
+            st.scene.slab.v.vh = rh
+            st.scene.draft.vw = rw
+            st.scene.draft.vh = rh
+
+            ui.engine.place_host(st.scene.slab.v.decl, rw, rh, st.sh, mut st.scene.slab.laid)
+            if aspect_fit_images_in_decl(mut st.scene.slab.v.decl, st.scene.slab.laid, st.img_w, st.img_h) {
+                ui.engine.place_host(st.scene.slab.v.decl, rw, rh, st.sh, mut st.scene.slab.laid)
+            }
+            let _ = st.scene.eph.fit_scrolls(st.scene.slab.v.decl, st.scene.slab.laid, st.scene.now_ns)
+
+            // Rotate prev/shown and commit -> project -> present -> flush synchronously
+            st.scene.slab.swap_shown()
+            ui.engine.commit(
+                st.scene.slab.v.decl,
+                st.scene.slab.laid,
+                st.scene.eph,
+                st.scene.slab.prev,
+                mut st.scene.motion,
+                .Relayout,
+                st.scene.now_ns,
+                mut st.scene.slab.shown,
+            )
+            ui.engine.project(st.scene.slab.v.decl, st.scene.slab.shown, false, mut st.scene.slab.out)
+            let _ = st.scene.routing.prepare_at(
+                mut st.scene.latch,
+                st.scene.members,
+                st.scene.slab.v.decl,
+                st.scene.slab.laid,
+                st.scene.slab.shown,
+                st.scene.slab.out.hits,
+                st.scene.slab.v.fields,
+                st.scene.slab.v.field_stops,
+                false,
+                0.0,
+                0.0,
+                st.scene.eph.focus,
+                false,
+            )
+            st.scene.a11y.begin()
+            st.scene.a11y.sync(st.scene.slab.v.decl, st.scene.slab.shown, st.scene.eph, true)
+            ui.engine.Backend.present(mut st.sh, st.scene.slab.v.decl, st.scene.slab.shown, st.scene.slab.out, .Relayout)
+            if !st.scene.a11y.update.is_empty() {
+                ui.engine.Backend.access(mut st.sh, st.scene.a11y)
+            }
+            st.scene.shown_ns = st.scene.now_ns
+            st.scene.frames = st.scene.frames + 1u64
+            let _ = st.sh.flush(st.scene.slab.v.decl.bytes.view_of(), .Relayout, false)
+            st.scene.routing.publish(mut st.scene.latch)
+            handled = 1u64
+        }
+    }
+    std.hot.box_put<ScanLiveBox>(box_id, move st)
+    handled
+}
+
+/// Polls host events while keeping `scan_studio_live_relayout_cb` active during modal resize drags.
+/// Returns `(sh, scene, event_count, did_live_resize, last_vw, last_vh)`.
+pub fn live_poll_window(
+    move sh: ui.Window,
+    move scene: ui.Scene<UiMsg>,
+    wait_ms: u64,
+    img_w: u32,
+    img_h: u32,
+    mut ev: [ui.engine.HostEvent],
+) -> (ui.Window, ui.Scene<UiMsg>, u64, bool, f32, f32) needs { ui.WindowHost, WinPlatform } {
+    let host_h = sh.host_handle()
+    if host_h == 0u64 || ev.len == 0u64 {
+        return (move sh, move scene, 0u64, false, 0.0, 0.0)
+    }
+    // Keep the @c_fn symbol reachable in dead-code analysis and linking.
+    if false {
+        let _ = scan_studio_live_relayout_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
+    }
+    let cb = WinPlatform.live_relayout_sym()
+    let box_id = std.hot.box_new<ScanLiveBox>(ScanLiveBox {
+        sh: move sh
+        scene: move scene
+        img_w: img_w
+        img_h: img_h
+    })
+    let n = ui.poll_live(host_h, wait_ms, mut ev, cb, box_id)
+    let st: ScanLiveBox = std.hot.box_take<ScanLiveBox>(box_id)
+    let _ = std.hot.try_box_drop<ScanLiveBox>(box_id)
+    (move st.sh, move st.scene, n, st.resized, st.last_vw, st.last_vh)
+}
+
+/// Runs one normal frame step for `scene` on `sh` via upstream `Scene.step_host_with`,
+/// then applies the `#2591` aspect-fit image pass using `scene.vp()` so `scan_img` and its
+/// hit-test `ev.rect` stay pixel-aligned at every DPI and window size.
+pub fn step_and_present_with_aspect_fit(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<UiMsg>,
+    state: UiState,
+) needs { ui.WindowHost } {
+    let kind = scene.step_host_with(state, mut sh, { s, mut v => draw_app(.Main, s, mut v) })
+    if !(kind is .Idle) {
+        let vp = scene.vp()
+        if vp.w > 0.0 && vp.h > 0.0
+            && aspect_fit_images_in_decl(mut scene.slab.v.decl, scene.slab.laid, state.preview_w, state.preview_h)
+        {
+            ui.engine.place_host(scene.slab.v.decl, vp.w, vp.h, sh, mut scene.slab.laid)
+            let _ = scene.eph.fit_scrolls(scene.slab.v.decl, scene.slab.laid, scene.now_ns)
+            ui.engine.commit(
+                scene.slab.v.decl,
+                scene.slab.laid,
+                scene.eph,
+                scene.slab.prev,
+                mut scene.motion,
+                .Relayout,
+                scene.now_ns,
+                mut scene.slab.shown,
+            )
+            ui.engine.project(scene.slab.v.decl, scene.slab.shown, false, mut scene.slab.out)
+            let _ = scene.routing.prepare_at(
+                mut scene.latch,
+                scene.members,
+                scene.slab.v.decl,
+                scene.slab.laid,
+                scene.slab.shown,
+                scene.slab.out.hits,
+                scene.slab.v.fields,
+                scene.slab.v.field_stops,
+                false,
+                0.0,
+                0.0,
+                scene.eph.focus,
+                false,
+            )
+            scene.a11y.begin()
+            scene.a11y.sync(scene.slab.v.decl, scene.slab.shown, scene.eph, true)
+            ui.engine.Backend.present(mut sh, scene.slab.v.decl, scene.slab.shown, scene.slab.out, .Relayout)
+            if !scene.a11y.update.is_empty() {
+                ui.engine.Backend.access(mut sh, scene.a11y)
+            }
+            scene.routing.publish(mut scene.latch)
+        }
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+    } else if sh.has_pending_submit() {
+        let _ = sh.present(mut scene, .Idle, scene.wants_frame())
+    }
+}

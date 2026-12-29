@@ -24,7 +24,9 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["scan_win_*"]
+        // WORKAROUND(anomalyco/blood#2591): `scan_studio_live_relayout_cb` is our custom
+        // `ui.poll_live` callback for mid-drag aspect-fit preview resizing.
+        symbols: ["scan_win_*", "scan_studio_live_relayout_cb"]
         windows: Link {
             c_sources: ["native/win_platform.c", "native/paddle_ocr.c"]
             include_dirs: ["native"]

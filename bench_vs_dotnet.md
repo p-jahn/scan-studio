@@ -20,9 +20,9 @@ Startup measured over 3 consecutive runs (run 1 cold, runs 2–3 warm). "Visible
 
 | Metric | `main` (.NET WPF) | `blood-rewrite` (Blood 0.0.26) | Difference |
 |---|---:|---:|---|
-| Distribution size (`dist\ScanStudio`) | 267.77 MB (645 files) | **5.26 MB (3 files; exe 5.26 MB)** | 51× smaller, 215× fewer files |
-| Startup to visible window (runs 1 / 2 / 3) | 766 / 451 / 451 ms | **120 / 111 / 115 ms** | 4.0× faster warm (6.4× cold) |
-| Startup to first painted frame (runs 1 / 2 / 3) | 789 / 479 / 470 ms | **136 / 129 / 125 ms** | 3.7× faster warm (5.8× cold) |
+| Distribution size (`dist\ScanStudio`) | 267.77 MB (645 files) | **5.27 MB (3 files; exe 5.27 MB)** | 51× smaller, 215× fewer files |
+| Startup to visible window (runs 1 / 2 / 3) | 766 / 451 / 451 ms | **194 / 124 / 109 ms** | 3.9× faster warm (3.9× cold) |
+| Startup to first painted frame (runs 1 / 2 / 3) | 789 / 479 / 470 ms | **217 / 140 / 126 ms** | 3.6× faster warm (3.6× cold) |
 
 ---
 
@@ -32,12 +32,12 @@ Measured after a 2.5s warmup over a 5.0s idle sampling window (`CPU %` is percen
 
 | Mode & Metric | `main` (.NET WPF) | `blood-rewrite` (Blood 0.0.26) |
 |---|---:|---:|
-| **Visible window** — Working Set / Private Commit | 140.8 MB / **75.5 MB** | **109.8 MB** / 138.2 MB |
-| **Visible window** — Idle CPU (5s) | **46.9 ms (0.94%)** | 78.1 ms (1.56%) |
-| **Visible window** — Threads / Handles / GDI / USER | 27 / 1,093 / 32 / 35 | **16 / 302 / 24 / 19** |
-| **Tray `--background`** — Working Set / Private Commit | **96.1 MB / 28.1 MB** | 108.6 MB / 139.0 MB |
+| **Visible window** — Working Set / Private Commit | 140.8 MB / **75.5 MB** | **113.9 MB** / 142.4 MB |
+| **Visible window** — Idle CPU (5s) | 46.9 ms (0.94%) | **0.0 ms (0.00%)** |
+| **Visible window** — Threads / Handles / GDI / USER | 27 / 1,093 / 32 / 35 | **16 / 300 / 24 / 19** |
+| **Tray `--background`** — Working Set / Private Commit | **96.1 MB / 28.1 MB** | 113.6 MB / 143.1 MB |
 | **Tray `--background`** — Idle CPU (5s) | 62.5 ms (1.25%) | **15.6 ms (0.31%)** |
-| **Tray `--background`** — Threads / Handles / GDI / USER | 27 / 529 / 15 / 19 | **16 / 297 / 15 / 11** |
+| **Tray `--background`** — Threads / Handles / GDI / USER | 27 / 529 / 15 / 19 | **16 / 301 / 18 / 17** |
 
 ---
 
@@ -60,5 +60,5 @@ Measured in Release mode with `brightness = 12`, `contrast = 18`, `saturation = 
 
 ## 4. End-to-End Headless CLI Timings (`blood-rewrite` Release)
 
-- `ScanStudio.exe --paddle-test page-01-200dpi-gray.jpg` (cold start + JPEG decode + 395-word PaddleOCR ONNX inference): 1,998 ms
-- `ScanStudio.exe --proof-screenshots <dir>` (cold start + headless D3D12 init + 2 DeskJet JPEGs + PaddleOCR + color adjustment + 3 full 1280×860 PNG renders): 2,110 ms
+- `ScanStudio.exe --paddle-test page-01-200dpi-gray.jpg` (cold start + JPEG decode + 395-word PaddleOCR ONNX inference): 1,354 ms
+- `ScanStudio.exe --proof-screenshots <dir>` (cold start + headless D3D12 init + 2 DeskJet JPEGs + PaddleOCR + color adjustment + 3 full 1280×860 PNG renders): 1,422 ms

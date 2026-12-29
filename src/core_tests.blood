@@ -279,3 +279,74 @@ test "real DeskJet 2700 JPEG fixtures decode and run OCR headlessly" {
         }
     }
 }
+
+test "ocr hover aligns with real ui.Scene pointer Move coordinates at non-zero image offset" {
+    let sess = SessionState {
+        profile_dir: "."
+        export_dir: "."
+        lang: .En
+        doc: doc_new("doc-hover")
+    }
+    let page = ScanPage {
+        id: "page-1"
+        number: 1u64
+        jpeg: []
+        preview: image.Image { w: 100u32, h: 100u32, pixels: [] }
+        pixel_width: 1000u32
+        pixel_height: 1000u32
+        dpi: 300u32
+        color_mode: "RGB24"
+        ocr: .Some(PageOcr {
+            backend: .Windows
+            language: "en-US"
+            adjustments: ImageAdjustments {}
+            words: [
+                RecognizedWord { text: "TOPLEFT", bounds: WordBounds { x: 80.0, y: 80.0, width: 120.0, height: 40.0 } },
+                RecognizedWord { text: "GIRAFFE", bounds: WordBounds { x: 580.0, y: 440.0, width: 120.0, height: 40.0 } },
+            ]
+        })
+    }
+    doc_add_page(mut sess.doc, move page)
+    let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+    defer std.sync.Shared.release_mutex(move shared)
+
+    let ui_state = UiState {
+        lang: .En
+        dark: true
+        win_w: 1600.0
+        win_h: 1000.0
+        selected_page_id: .Some("page-1")
+        ocr_enabled: true
+        preview_img: .Some(ui.ImageId { raw: 1u32 })
+        preview_w: 1000u32
+        preview_h: 1000u32
+        mcp_settings: LocalMcpSettings {}
+    }
+
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.new<UiMsg>(1600.0, 1000.0)
+    let _ = scene.step_outline_with(ui_state, mut sh, ui.OutlineText {}, { s, mut v => draw_app(.Main, s, mut v) })
+
+    let img_key = ui.key("window_stack").child("root").child("scan_tab").child("scan_cols").child("center_panel").child("prev_frame").child("scan_img")
+    let .Some(rect) = scene.rect_of(img_key) else { assert false; return }
+    // Verify scan_img is offset from window origin (the exact case that exposed double-subtracting rx/ry)
+    assert rect.x > 200.0 && rect.y > 50.0 && rect.w > 200.0 && rect.h > 200.0
+
+    // Send a real pointer Move directly over "GIRAFFE" (center at 0.64, 0.46)
+    let mx = rect.x + 0.64 * rect.w
+    let my = rect.y + 0.46 * rect.h
+    scene.input_with(
+        mut ui_state,
+        ui.Input.Move { x: mx, y: my },
+        { s, mut v => draw_app(.Main, s, mut v) },
+        { mut s, move msg, move cmds =>
+            if msg is .OcrHoverMove { x, y, rx, ry, rw, rh } {
+                update_ocr_hover(mut s, shared, x, y, rx, ry, rw, rh)
+            }
+            move cmds
+        },
+    )
+    assert ui_state.hovered_ocr_word == "GIRAFFE"
+    assert (ui_state.hover_x - mx).abs() < 4.0
+    assert (ui_state.hover_y - (rect.y + 0.44 * rect.h)).abs() < 4.0
+}
