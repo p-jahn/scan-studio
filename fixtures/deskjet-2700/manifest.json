@@ -1,0 +1,24 @@
+[
+  {
+    "File": "page-01-200dpi-gray.jpg",
+    "Sha256": "3e72bbc672d2b8df7f948cfd8697a8615484abf872a254416bc66af259d78ef4",
+    "SourcePdf": "scan-studio-e2e.pdf",
+    "SourceSha256": "4414b77e5eb580df9c477f47c0385373d6bebb85046f540448f74d58e8078cf9",
+    "SourcePage": 1,
+    "Width": 1653,
+    "Height": 2338,
+    "Dpi": 200,
+    "ColorMode": "Graustufen"
+  },
+  {
+    "File": "page-02-300dpi-color.jpg",
+    "Sha256": "53af2c67f67100ff26a45896fc3520c3f0d54658a6acaf27d313a2d379849195",
+    "SourcePdf": "scan-studio-e2e.pdf",
+    "SourceSha256": "4414b77e5eb580df9c477f47c0385373d6bebb85046f540448f74d58e8078cf9",
+    "SourcePage": 2,
+    "Width": 2480,
+    "Height": 3508,
+    "Dpi": 300,
+    "ColorMode": "Farbe"
+  }
+]

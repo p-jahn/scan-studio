@@ -30,7 +30,7 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     })
 
     // Inject real DeskJet 2700 JPEG fixtures via pure-Blood decoder
-    let jpg1 = try { std.sys.Fs.read("fixtures/local/deskjet-2700/page-01-200dpi-gray.jpg")? } catch {
+    let jpg1 = try { std.sys.Fs.read("fixtures/deskjet-2700/page-01-200dpi-gray.jpg")? } catch {
         _ => {
             std.sys.Stdio.eprintln("Missing fixture page-01-200dpi-gray.jpg")
             return 1u8
@@ -58,7 +58,7 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     }
     doc_add_page(mut sess.doc, move p1)
 
-    let jpg2 = try { std.sys.Fs.read("fixtures/local/deskjet-2700/page-02-300dpi-color.jpg")? } catch {
+    let jpg2 = try { std.sys.Fs.read("fixtures/deskjet-2700/page-02-300dpi-color.jpg")? } catch {
         _ => {
             std.sys.Stdio.eprintln("Missing fixture page-02-300dpi-color.jpg")
             return 1u8
@@ -217,47 +217,116 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     if ok1 && ok2 && ok3 && ok4 { 0u8 } else { 1u8 }
 }
 
-priv fn run_cli_paddle_test(jpg_path: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
-    let profile = default_profile_dir()
-    let cancel = std.sync.Shared.new_mutex<bool>(false)
-    defer std.sync.Shared.release_mutex(move cancel)
-    if !paddle_is_installed(profile) {
-        let _ = try std.sys.Stdio.write_out("Downloading and verifying PaddleOCR...\n")
-        match try install_paddle_ocr(profile, cancel) {
-            .Ok(_) => { let _ = try std.sys.Stdio.write_out("PaddleOCR installed.\n") }
-            .Err(e) => {
-                std.sys.Stdio.eprintln("Install failed: ${e.message}")
+priv fn print_ocr_result(label: str, res: PageOcr, w: u32, h: u32, show_all: bool) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${label} recognized ${res.words.len()} word(s) on ${w}x${h} (rot=${res.rotation}°)\n")
+    let lim = if show_all { res.words.len() } else { std.num.min<u64>(20u64, res.words.len()) }
+    for i in 0..lim {
+        let wd = res.words[i]
+        let _ = try std.sys.Stdio.write_out("  [${wd.bounds.x}, ${wd.bounds.y}, ${wd.bounds.width}x${wd.bounds.height}] ${wd.text}\n")
+    }
+    if !show_all && res.words.len() > lim {
+        let _ = try std.sys.Stdio.write_out("  ... (${res.words.len() - lim} more; pass --all to print all)\n")
+    }
+}
+
+priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
+    if args.len < 2u64 {
+        std.sys.Stdio.eprintln("Usage: --ocr-test <jpg> [paddle|windows|both] [--rotate 0|90|180|270] [--lang de-DE|en-US] [--all]")
+        return 1u8
+    }
+    let jpg_path = args[1u64].clone()
+    let mode = default_mode.clone()
+    let rotation: u32 = 0u32
+    let win_lang = if detect_german() { "de-DE" } else { "en-US" }
+    let show_all = false
+
+    let i: u64 = 2u64
+    while i < args.len {
+        let a = args[i].clone()
+        if a == "paddle" || a == "windows" || a == "both" {
+            mode = a
+        } else if a == "--all" {
+            show_all = true
+        } else if a == "--rotate" && i + 1u64 < args.len {
+            i += 1u64
+            let rv = args[i].clone()
+            if rv == "0" {
+                rotation = 0u32
+            } else if rv == "90" {
+                rotation = 90u32
+            } else if rv == "180" {
+                rotation = 180u32
+            } else if rv == "270" {
+                rotation = 270u32
+            } else {
+                std.sys.Stdio.eprintln("Invalid --rotate value (use 0, 90, 180, or 270).")
                 return 1u8
             }
+        } else if a == "--lang" && i + 1u64 < args.len {
+            i += 1u64
+            win_lang = args[i].clone()
         }
+        i += 1u64
     }
+
     let jpeg = try { std.sys.Fs.read(jpg_path)? } catch {
         _ => {
             std.sys.Stdio.eprintln("Failed to read ${jpg_path}")
             return 1u8
         }
     }
-    let (img, ow, oh) = try { decode_jpeg_with_fallback(jpeg.view_of(), 2048u32)? } catch {
-        _ => {
-            std.sys.Stdio.eprintln("Failed to decode JPEG")
-            return 1u8
-        }
-    }
-    match try recognize_rgba_paddle(profile, img, ow, oh, ImageAdjustments {}) {
-        .Ok(res) => {
-            let _ = try std.sys.Stdio.write_out("PaddleOCR recognized ${res.words.len()} word(s) on ${ow}x${oh}\n")
-            let lim = std.num.min<u64>(20u64, res.words.len())
-            for i in 0..lim {
-                let w = res.words[i]
-                let _ = try std.sys.Stdio.write_out("  [${w.bounds.x}, ${w.bounds.y}, ${w.bounds.width}x${w.bounds.height}] ${w.text}\n")
+
+    let failed = false
+    if mode == "paddle" || mode == "both" {
+        let profile = default_profile_dir()
+        let cancel = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move cancel)
+        if !paddle_is_installed(profile) {
+            let _ = try std.sys.Stdio.write_out("Downloading and verifying PaddleOCR...\n")
+            match try install_paddle_ocr(profile, cancel) {
+                .Ok(_) => { let _ = try std.sys.Stdio.write_out("PaddleOCR installed.\n") }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Install failed: ${e.message}")
+                    return 1u8
+                }
             }
-            0u8
         }
-        .Err(e) => {
-            std.sys.Stdio.eprintln("PaddleOCR failed: ${e.message}")
-            1u8
+        let (img, ow, oh) = try { decode_jpeg_with_fallback(jpeg.view_of(), 1536u32)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Failed to decode JPEG")
+                return 1u8
+            }
+        }
+        let oriented = rotate_rgba_owned(move img, rotation)
+        let (rw, rh) = rotated_dims(ow, oh, rotation)
+        match try recognize_rgba_paddle(profile, oriented, rw, rh, ImageAdjustments {}, rotation) {
+            .Ok(res) => print_ocr_result("PaddleOCR", res, rw, rh, show_all)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("PaddleOCR failed: ${e.message}")
+                failed = true
+            }
         }
     }
+
+    if mode == "windows" || mode == "both" {
+        let (img, ow, oh) = try { decode_jpeg_with_fallback(jpeg.view_of(), 2600u32)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Failed to decode JPEG")
+                return 1u8
+            }
+        }
+        let oriented = rotate_rgba_owned(move img, rotation)
+        let (rw, rh) = rotated_dims(ow, oh, rotation)
+        match try recognize_rgba_windows(oriented, rw, rh, win_lang, ImageAdjustments {}, rotation) {
+            .Ok(res) => print_ocr_result("Windows OCR (${win_lang})", res, rw, rh, show_all)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Windows OCR failed: ${e.message}")
+                failed = true
+            }
+        }
+    }
+
+    if failed { 1u8 } else { 0u8 }
 }
 
 priv fn run_cli_scan_test(out_pdf: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
@@ -1284,7 +1353,12 @@ pub fn main() -> u8 {
         }
         if args.len() >= 2u64 && args[0u64] == "--paddle-test" {
             return provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
-                run_cli_paddle_test(args[1u64])
+                run_cli_ocr_test(args.view_of(), "paddle")
+            }
+        }
+        if args.len() >= 2u64 && args[0u64] == "--ocr-test" {
+            return provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
+                run_cli_ocr_test(args.view_of(), "both")
             }
         }
         if args.len() >= 2u64 && args[0u64] == "--proof-screenshots" {

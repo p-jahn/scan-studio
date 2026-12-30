@@ -245,38 +245,33 @@ test "pure-blood clock and timestamp pdf name" {
 
 test "real DeskJet 2700 JPEG fixtures decode and run OCR headlessly" {
     provide { std.sys.Host, WinPlatform } {
-        let p1 = "fixtures/local/deskjet-2700/page-01-200dpi-gray.jpg"
-        if (std.sys.Fs.exists(p1) ?? false) {
-            let jpg1 = std.sys.Fs.read(p1)?
-            let (img1, ow1, oh1) = decode_jpeg_with_fallback(jpg1.view_of(), 1600u32)?
-            assert ow1 == 1653u32 && oh1 == 2338u32
-            assert img1.w > 0u32 && img1.h > 0u32
+        let jpg1 = std.sys.Fs.read("fixtures/deskjet-2700/page-01-200dpi-gray.jpg")?
+        let (img1, ow1, oh1) = decode_jpeg_with_fallback(jpg1.view_of(), 1600u32)?
+        assert ow1 == 1653u32 && oh1 == 2338u32
+        assert img1.w > 0u32 && img1.h > 0u32
 
-            // Exercise Windows OCR headlessly on the real scanned JPEG fixture
-            let win_res = try recognize_rgba_windows(img1, ow1, oh1, "de-DE", ImageAdjustments {})
-            if win_res is .Ok(ocr_de) {
-                assert ocr_de.words.len() > 0u64
-            } else {
-                let win_en = try recognize_rgba_windows(img1, ow1, oh1, "en-US", ImageAdjustments {})
-                if win_en is .Ok(ocr_en) {
-                    assert ocr_en.words.len() > 0u64
-                }
-            }
-
-            // Exercise pure-Blood PaddleOCR pipeline headlessly when models are installed
-            let profile = default_profile_dir()
-            if paddle_is_installed(profile) {
-                let pad_res = recognize_rgba_paddle(profile, img1, ow1, oh1, ImageAdjustments {})?
-                assert pad_res.words.len() > 0u64
+        // Exercise Windows OCR headlessly on the real scanned JPEG fixture
+        let win_res = try recognize_rgba_windows(img1, ow1, oh1, "de-DE", ImageAdjustments {})
+        if win_res is .Ok(ocr_de) {
+            assert ocr_de.words.len() > 0u64
+        } else {
+            let win_en = try recognize_rgba_windows(img1, ow1, oh1, "en-US", ImageAdjustments {})
+            if win_en is .Ok(ocr_en) {
+                assert ocr_en.words.len() > 0u64
             }
         }
-        let p2 = "fixtures/local/deskjet-2700/page-02-300dpi-color.jpg"
-        if (std.sys.Fs.exists(p2) ?? false) {
-            let jpg2 = std.sys.Fs.read(p2)?
-            let (img2, ow2, oh2) = decode_jpeg_with_fallback(jpg2.view_of(), 1200u32)?
-            assert ow2 == 2480u32 && oh2 == 3508u32
-            assert img2.w > 0u32 && img2.h > 0u32
+
+        // Exercise pure-Blood PaddleOCR pipeline headlessly when models are installed
+        let profile = default_profile_dir()
+        if paddle_is_installed(profile) {
+            let pad_res = recognize_rgba_paddle(profile, img1, ow1, oh1, ImageAdjustments {})?
+            assert pad_res.words.len() > 0u64
         }
+
+        let jpg2 = std.sys.Fs.read("fixtures/deskjet-2700/page-02-300dpi-color.jpg")?
+        let (img2, ow2, oh2) = decode_jpeg_with_fallback(jpg2.view_of(), 1200u32)?
+        assert ow2 == 2480u32 && oh2 == 3508u32
+        assert img2.w > 0u32 && img2.h > 0u32
     }
 }
 
@@ -479,9 +474,7 @@ priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
 
 test "session_run_ocr_page rotates image by page.rotation before OCR and caches by rotation" {
     provide { std.sys.Host, WinPlatform } {
-        let p1 = "fixtures/local/deskjet-2700/page-01-200dpi-gray.jpg"
-        if !(std.sys.Fs.exists(p1) ?? false) { return }
-        let jpg1 = std.sys.Fs.read(p1)?
+        let jpg1 = std.sys.Fs.read("fixtures/deskjet-2700/page-01-200dpi-gray.jpg")?
         let (img_upright, _, _) = decode_jpeg_with_fallback(jpg1.view_of(), 1200u32)?
         // Simulate a sideways scan (rotated 90° CW on the flatbed) that needs 270° CW (90° CCW) rotation to read upright.
         let sideways = rotate_rgba(img_upright, 90u32)
