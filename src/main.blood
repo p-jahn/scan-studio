@@ -1,11 +1,64 @@
 namespace scan_studio
 
-priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinPlatform, ui.WindowHost } {
+priv fn find_ocr_word_center(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    page_id: str,
+    target_substr: str,
+    fallback_idx: u64,
+    rect_w: f32,
+    rect_h: f32,
+) -> Option<(f32, f32)> {
+    std.sync.Shared.with_mutex(shared, { ss =>
+        if doc_find_index(ss.doc, page_id, false) is .Some(idx) {
+            let p = ss.doc.pages[idx]
+            if p.ocr is .Some(o) && !o.words.is_empty() {
+                let chosen = o.words[std.num.min<u64>(fallback_idx, o.words.len() - 1u64)]
+                if !target_substr.is_empty() {
+                    for w in o.words {
+                        if w.text == target_substr {
+                            chosen = w
+                            break
+                        }
+                    }
+                }
+                let nx = ((chosen.bounds.x + chosen.bounds.width * 0.5) / p.pixel_width.to_f64()).to_f32()
+                let ny = ((chosen.bounds.y + chosen.bounds.height * 0.5) / p.pixel_height.to_f64()).to_f32()
+                return .Some((nx * rect_w, ny * rect_h))
+            }
+        }
+        .None
+    })
+}
+
+priv fn run_cli_proof_screenshots(args: [str]) -> u8 needs { std.sys.Host, WinPlatform, ui.WindowHost } {
+    if args.len < 2u64 {
+        std.sys.Stdio.eprintln("Usage: --proof-screenshots <out-dir> [--lang en|de] [--theme dark|light] [--hover-frames]")
+        return 1u8
+    }
+    let out_dir = args[1u64].clone()
     let _ = try std.sys.Fs.make_dir_all(out_dir)
     let profile = default_profile_dir()
     let export_dir = default_export_dir()
     let lang: Lang = if detect_german() { .De } else { .En }
     let dark = detect_dark_mode()
+    let want_hover_frames = false
+
+    let ai: u64 = 2u64
+    while ai < args.len {
+        let a = args[ai].clone()
+        if a == "--lang" && ai + 1u64 < args.len {
+            ai += 1u64
+            let lv = args[ai].clone()
+            if lv == "en" { lang = .En } else if lv == "de" { lang = .De }
+        } else if a == "--theme" && ai + 1u64 < args.len {
+            ai += 1u64
+            let tv = args[ai].clone()
+            if tv == "dark" { dark = true } else if tv == "light" { dark = false }
+        } else if a == "--hover-frames" {
+            want_hover_frames = true
+        }
+        ai += 1u64
+    }
 
     let sess = session_new(profile, export_dir, lang)
     sess.device = .Some(PrinterDevice {
@@ -15,7 +68,7 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     })
     sess.capabilities = .Some(ScannerCapabilities {
         model: "DeskJet 2700 All-in-One Printer series"
-        resolutions: [75u32, 100u32, 200u32, 300u32]
+        resolutions: [75u32, 100u32, 200u32, 300u32, 600u32, 1200u32]
         color_modes: ["RGB24", "Grayscale8"]
         max_width: 2550u32
         max_height: 3508u32
@@ -29,16 +82,16 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
         calibration: "OK"
     })
 
-    // Inject real DeskJet 2700 JPEG fixtures via pure-Blood decoder
-    let jpg1 = try { std.sys.Fs.read("fixtures/deskjet-2700/page-01-200dpi-gray.jpg")? } catch {
+    // Inject real DeskJet 2700 300 DPI color JPEG fixture via pure-Blood decoder
+    let jpg_color = try { std.sys.Fs.read("fixtures/deskjet-2700/page-02-300dpi-color.jpg")? } catch {
         _ => {
-            std.sys.Stdio.eprintln("Missing fixture page-01-200dpi-gray.jpg")
+            std.sys.Stdio.eprintln("Missing fixture page-02-300dpi-color.jpg")
             return 1u8
         }
     }
-    let p1 = try { page_from_jpeg("page-1", move jpg1, 200u32, "Grayscale8", "de-DE")? } catch {
+    let p1 = try { page_from_jpeg("page-1", move jpg_color.clone(), 300u32, "RGB24", "de-DE")? } catch {
         _ => {
-            std.sys.Stdio.eprintln("Failed to decode fixture page-01")
+            std.sys.Stdio.eprintln("Failed to decode fixture page-02")
             return 1u8
         }
     }
@@ -58,19 +111,15 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     }
     doc_add_page(mut sess.doc, move p1)
 
-    let jpg2 = try { std.sys.Fs.read("fixtures/deskjet-2700/page-02-300dpi-color.jpg")? } catch {
-        _ => {
-            std.sys.Stdio.eprintln("Missing fixture page-02-300dpi-color.jpg")
-            return 1u8
-        }
-    }
-    let p2 = try { page_from_jpeg("page-2", move jpg2, 300u32, "RGB24", "de-DE")? } catch {
+    let p2 = try { page_from_jpeg("page-2", move jpg_color, 300u32, "RGB24", "de-DE")? } catch {
         _ => {
             std.sys.Stdio.eprintln("Failed to decode fixture page-02")
             return 1u8
         }
     }
-    p2.adjustments = ImageAdjustments { brightness: 12i32, contrast: 18i32, saturation: 20i32 }
+    p2.rotation = 90u32
+    p2.adjustments = ImageAdjustments { brightness: -20i32, contrast: 50i32, saturation: 95i32 }
+    p2.ocr_backend = .Windows
     doc_add_page(mut sess.doc, move p2)
 
     let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
@@ -84,6 +133,7 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
         lang: lang
         dark: dark
         accent_rgb: WinPlatform.accent_rgb()
+        selected_dpi_idx: 3u64
         selected_page_id: .Some("page-1")
         preserve_selection_once: true
         preview_dirty: true
@@ -104,7 +154,17 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     let ok4 = false
     let clip_ok = false
     let stage: u64 = 0u64
+    let hover_step: u64 = 0u64
+    let hover_total: u64 = 45u64
+    let hover_manifest = std.bytes.Bytes.new()
+    let cur_cursor_x: f32 = 0.0
+    let cur_cursor_y: f32 = 0.0
     let img_key = ui.key("window_stack").child("root").child("scan_tab").child("scan_cols").child("center_panel").child("prev_frame").child("scan_img")
+    let cached_rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    // Single-line sweep bounds on page-02-300dpi-color.jpg ("Seit mehr als 20 Jahren darf ich als Zoodirektor die Entwicklung des Zoo Dresden mitgestalten.")
+    let sweep_x0: f32 = 850.0 / 2480.0
+    let sweep_x1: f32 = 2230.0 / 2480.0
+    let sweep_y: f32 = 317.5 / 3508.0
 
     while r.next(
         mut ui_state,
@@ -133,19 +193,14 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
             if r.find_slot(.Main) is .Some(ix) {
                 if r.take_slot(ix) is .Some(slot) {
                     if slot.session.scene.rect_of(img_key) is .Some(rect) {
-                        let target_pt: Option<(f32, f32)> = std.sync.Shared.with_mutex(shared, { ss =>
-                            if doc_find_index(ss.doc, "page-1", false) is .Some(idx) {
-                                let p = ss.doc.pages[idx]
-                                if p.ocr is .Some(o) && !o.words.is_empty() {
-                                    let w = o.words[0u64]
-                                    let nx = ((w.bounds.x + w.bounds.width * 0.5) / p.pixel_width.to_f64()).to_f32()
-                                    let ny = ((w.bounds.y + w.bounds.height * 0.5) / p.pixel_height.to_f64()).to_f32()
-                                    return .Some((nx * rect.w, ny * rect.h))
-                                }
-                            }
-                            .None
-                        })
-                        if target_pt is .Some((hx, hy)) {
+                        cached_rect = rect
+                        if want_hover_frames {
+                            let lx = sweep_x0 * rect.w
+                            let ly = sweep_y * rect.h
+                            cur_cursor_x = rect.x + lx
+                            cur_cursor_y = rect.y + ly
+                            let _ = update_ocr_hover(mut ui_state, lx, ly, rect.x, rect.y, rect.w, rect.h)
+                        } else if find_ocr_word_center(shared, "page-1", "MITEINANDER", 0u64, rect.w, rect.h) is .Some((hx, hy)) {
                             let _ = update_ocr_hover(mut ui_state, hx, hy, rect.x, rect.y, rect.w, rect.h)
                         }
                     }
@@ -153,10 +208,42 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
                 }
             }
             r.invalidate(.Main)
-            stage = 2u64
+            stage = if want_hover_frames { 10u64 } else { 2u64 }
+        } else if stage == 10u64 {
+            let fname = if hover_step < 10u64 { "hover-0${hover_step}.png" } else { "hover-${hover_step}.png" }
+            let frame_path = std.path.join(out_dir, fname)
+            let _ = r.with_window(.Main, { mut win =>
+                let _ = win.screenshot(frame_path)
+            })
+            let delay_cs: u64 = if hover_step == 0u64 || hover_step + 1u64 == hover_total { 85u64 } else { 16u64 }
+            let cx_i = cur_cursor_x.to_i64()
+            let cy_i = cur_cursor_y.to_i64()
+            hover_manifest.push_str("${fname}\t${cx_i}\t${cy_i}\t${delay_cs}\t${ui_state.hovered_ocr_word}\n")
+            hover_step += 1u64
+            if hover_step < hover_total {
+                let frac = hover_step.to_f32() / (hover_total - 1u64).to_f32()
+                let nx = sweep_x0 + (sweep_x1 - sweep_x0) * frac
+                let lx = nx * cached_rect.w
+                let ly = sweep_y * cached_rect.h
+                cur_cursor_x = cached_rect.x + lx
+                cur_cursor_y = cached_rect.y + ly
+                let _ = update_ocr_hover(mut ui_state, lx, ly, cached_rect.x, cached_rect.y, cached_rect.w, cached_rect.h)
+                r.invalidate(.Main)
+            } else {
+                let manifest_txt = try { hover_manifest.to_str()? } catch { _ => "" }
+                let _ = try atomic_write_text(std.path.join(out_dir, "hover-manifest.txt"), manifest_txt, true)
+                // Capture clean no-hover hero shot as 01-scan-paddle-ocr.png too
+                ui_state.hovered_ocr_idx = .None
+                ui_state.hovered_ocr_word = ""
+                r.invalidate(.Main)
+                stage = 2u64
+            }
         } else if stage == 2u64 {
             let _ = r.with_window(.Main, { mut win =>
                 ok1 = win.screenshot(shot1)
+            })
+            std.sync.Shared.with_mutex(shared, { mut ss =>
+                ss.doc.ocr_enabled = false
             })
             ui_state.selected_page_id = .Some("page-2")
             ui_state.hovered_ocr_word = ""
@@ -1363,7 +1450,7 @@ pub fn main() -> u8 {
         }
         if args.len() >= 2u64 && args[0u64] == "--proof-screenshots" {
             return provide { ui.WindowHost } {
-                run_cli_proof_screenshots(args[1u64])
+                run_cli_proof_screenshots(args.view_of())
             }
         }
         let start_hidden = args.len() >= 1u64 && args[0u64] == "--background"
