@@ -26,7 +26,7 @@ A Windows desktop scanner app written in [Blood](https://github.com/anomalyco/bl
 ## Features
 
 - Automatic mDNS device discovery (`_uscan._tcp.local.` / `_uscans._tcp.local.`) and offline/reconnect detection.
-- Fast 75 DPI preview, selectable DPI and color mode, and multipage PDF 1.4 export with timestamped filenames and ISO A4 page sizing.
+- Fast 75 DPI preview, selectable DPI and color mode, automatic upright orientation detection via parallel 4-way Windows OCR (**Auto-rotate** toggle and `page_auto_rotate` MCP tool), and multipage PDF 1.4 export with timestamped filenames and ISO A4 page sizing.
 - Rotate (CW / CCW), reorder, delete/restore (recycle bin), and adjust brightness, contrast, and saturation per page.
 - Local OCR for searchable PDFs with interactive word highlight previews:
   - **Windows OCR** built in (`de-DE` / `en-US`).

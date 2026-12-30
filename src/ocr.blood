@@ -43,6 +43,7 @@ pub struct OrientationScore {
 pub struct AutoRotateResult {
     pub rotation: u32
     pub rotated: bool
+    pub confident: bool = false
     pub scores: Vec<OrientationScore>
 }
 
@@ -59,7 +60,8 @@ priv fn is_word_letter(c: u32) -> bool {
     (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
     (c >= 0x00C0u32 && c <= 0x00D6u32) ||
     (c >= 0x00D8u32 && c <= 0x00F6u32) ||
-    (c >= 0x00F8u32 && c <= 0x024Fu32)
+    (c >= 0x00F8u32 && c <= 0x024Fu32) ||
+    (c >= 0x1E00u32 && c <= 0x1EFFu32)
 }
 
 priv fn is_ascii_digit_cp(c: u32) -> bool {
@@ -98,8 +100,8 @@ pub fn score_ocr_words(rotation: u32, words: [RecognizedWord]) -> OrientationSco
                 letters += 1u64
             } else if is_ascii_digit_cp(c) {
                 digits += 1u64
-            } else if c == '-' && i > lo && i + 1u64 < hi && is_word_letter(cps[i - 1u64]) && is_word_letter(cps[i + 1u64]) {
-                // Allow interior hyphen in compound words like "Karl-Heinz"
+            } else if (c == '-' || c == '\'' || c == 0x2019u32) && i > lo && i + 1u64 < hi && is_word_letter(cps[i - 1u64]) && is_word_letter(cps[i + 1u64]) {
+                // Allow interior hyphen or apostrophe in words like "Karl-Heinz" or "don't"
             } else {
                 other += 1u64
             }
@@ -120,33 +122,43 @@ pub fn score_ocr_words(rotation: u32, words: [RecognizedWord]) -> OrientationSco
     }
 }
 
+priv fn orientation_score_beats(a: OrientationScore, b: OrientationScore) -> bool {
+    a.score > b.score ||
+    (a.score == b.score && a.clean_char_count > b.clean_char_count) ||
+    (a.score == b.score && a.clean_char_count == b.clean_char_count && a.word_count > b.word_count)
+}
+
 /// Selects the best corrective clockwise rotation (0/90/180/270) from 4 orientation scores.
-/// Keeps `0°` unless another orientation wins by a clear margin, avoiding random rotations on blank or photo-only pages.
+/// Sets `confident = true` only when the winner has sufficient text signal and beats the runner-up
+/// by a clear margin, avoiding random rotations or clobbering manual rotations on blank/photo pages.
 pub fn choose_best_orientation(move scores: Vec<OrientationScore>) -> AutoRotateResult {
-    let base0 = OrientationScore { rotation: 0u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 }
-    let best = base0
+    let zero = OrientationScore { rotation: 0u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 }
+    let best = zero
+    let runner_up = zero
     let has_best = false
+    let has_runner = false
     for sc in scores {
-        if sc.rotation == 0u32 {
-            base0 = sc
-        }
-        if !has_best ||
-           sc.score > best.score ||
-           (sc.score == best.score && sc.clean_char_count > best.clean_char_count) ||
-           (sc.score == best.score && sc.clean_char_count == best.clean_char_count && sc.word_count > best.word_count) {
+        if !has_best {
             best = sc
             has_best = true
+        } else if orientation_score_beats(sc, best) {
+            runner_up = best
+            has_runner = true
+            best = sc
+        } else if !has_runner || orientation_score_beats(sc, runner_up) {
+            runner_up = sc
+            has_runner = true
         }
     }
-    if best.rotation == 0u32 {
-        return AutoRotateResult { rotation: 0u32, rotated: false, scores: move scores }
+    if !has_best {
+        return AutoRotateResult { rotation: 0u32, rotated: false, confident: false, scores: move scores }
     }
-    let has_signal = best.clean_word_count >= 2u64 && best.word_count >= 2u64
-    let beats_base = best.score >= base0.score + 8u64 && (best.score * 100u64 >= base0.score * 120u64)
-    if has_signal && beats_base {
-        AutoRotateResult { rotation: best.rotation, rotated: true, scores: move scores }
+    let has_signal = best.clean_word_count >= 2u64 && best.clean_char_count >= 6u64 && best.word_count >= 2u64
+    let beats_runner = best.score >= runner_up.score + 8u64 && (best.score * 100u64 >= runner_up.score * 120u64)
+    if has_signal && beats_runner {
+        AutoRotateResult { rotation: best.rotation, rotated: best.rotation != 0u32, confident: true, scores: move scores }
     } else {
-        AutoRotateResult { rotation: 0u32, rotated: false, scores: move scores }
+        AutoRotateResult { rotation: 0u32, rotated: false, confident: false, scores: move scores }
     }
 }
 

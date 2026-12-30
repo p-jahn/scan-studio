@@ -605,6 +605,9 @@ test "score_ocr_words filters upside-down gibberish and choose_best_orientation 
         RecognizedWord { text: "Zoodirektor", bounds: b },
         RecognizedWord { text: "Karl-Heinz", bounds: b },
         RecognizedWord { text: "Größe.", bounds: b },
+        RecognizedWord { text: "STRAẞE", bounds: b },
+        RecognizedWord { text: "don't", bounds: b },
+        RecognizedWord { text: "visitor’s", bounds: b },
         RecognizedWord { text: "2026", bounds: b },
     ]
     let upside_down_words: Vec<RecognizedWord> = [
@@ -615,24 +618,37 @@ test "score_ocr_words filters upside-down gibberish and choose_best_orientation 
     ]
     let s0 = score_ocr_words(0u32, upright_words.view_of())
     let s180 = score_ocr_words(180u32, upside_down_words.view_of())
-    assert s0.word_count == 4u64
-    assert s0.clean_word_count == 3u64
+    assert s0.word_count == 7u64
+    assert s0.clean_word_count == 6u64
     assert s180.word_count == 4u64
     assert s180.clean_word_count == 0u64
     assert s0.score > s180.score
 
-    // Blank/noise-only scores must stay at 0°
+    // Blank/noise-only scores must stay at 0° with confident == false
     let blank_scores: Vec<OrientationScore> = [
         OrientationScore { rotation: 0u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
-        OrientationScore { rotation: 90u32, word_count: 1u64, clean_word_count: 1u64, clean_char_count: 2u64, score: 5u64 },
+        OrientationScore { rotation: 90u32, word_count: 2u64, clean_word_count: 2u64, clean_char_count: 4u64, score: 10u64 },
         OrientationScore { rotation: 180u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
         OrientationScore { rotation: 270u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
     ]
     let blank_res = choose_best_orientation(move blank_scores)
     assert blank_res.rotation == 0u32
     assert !blank_res.rotated
+    assert !blank_res.confident
 
-    // Clear winner at 270° must rotate
+    // 90° vs 270° tie must be inconclusive (must not pick 90° by array order)
+    let tie_scores: Vec<OrientationScore> = [
+        OrientationScore { rotation: 0u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
+        OrientationScore { rotation: 90u32, word_count: 10u64, clean_word_count: 10u64, clean_char_count: 50u64, score: 50u64 },
+        OrientationScore { rotation: 180u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
+        OrientationScore { rotation: 270u32, word_count: 10u64, clean_word_count: 10u64, clean_char_count: 50u64, score: 50u64 },
+    ]
+    let tie_res = choose_best_orientation(move tie_scores)
+    assert tie_res.rotation == 0u32
+    assert !tie_res.rotated
+    assert !tie_res.confident
+
+    // Clear winner at 270° must rotate with confident == true
     let win_scores: Vec<OrientationScore> = [
         OrientationScore { rotation: 0u32, word_count: 12u64, clean_word_count: 2u64, clean_char_count: 6u64, score: 20u64 },
         OrientationScore { rotation: 90u32, word_count: 8u64, clean_word_count: 1u64, clean_char_count: 3u64, score: 12u64 },
@@ -642,6 +658,36 @@ test "score_ocr_words filters upside-down gibberish and choose_best_orientation 
     let win_res = choose_best_orientation(move win_scores)
     assert win_res.rotation == 270u32
     assert win_res.rotated
+    assert win_res.confident
+}
+
+test "session_auto_rotate_page preserves manual rotation on blank pages and sync_ui reports rotated dimensions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinPlatform } {
+        let blank_img = image.Image { w: 120u32, h: 200u32, pixels: Vec.filled<u8>(120u64 * 200u64 * 4u64, 255u8) }
+        let blank_jpg = image.jpeg_encode_420(blank_img, 85u32)?
+        let sess = session_new(".", ".", .En)
+        let pg = page_from_jpeg("page-1", move blank_jpg, 300u32, "RGB24", "en-US")?
+        pg.rotation = 90u32
+        doc_add_page(mut sess.doc, move pg)
+        let rev0 = sess.doc.revision
+        let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // Rotated page caption must display rotated landscape dimensions (200 × 120 px)
+        let ui_st = UiState { lang: .En, dark: true, selected_page_id: .Some("page-1"), mcp_settings: LocalMcpSettings {} }
+        sync_ui_from_session(mut ui_st, shared)
+        assert ui_st.cur_info.contains("200 × 120 px")
+
+        // Inconclusive blank page must keep manual 90° rotation untouched
+        let (prev_rot, final_rot, changed, res) = session_auto_rotate_page(shared, "page-1")?
+        assert prev_rot == 90u32
+        assert final_rot == 90u32
+        assert !changed
+        assert !res.confident
+        let (stored_rot, rev1): (u32, u64) = std.sync.Shared.with_mutex(shared, { s => (s.doc.pages[0u64].rotation, s.doc.revision) })
+        assert stored_rot == 90u32
+        assert rev1 == rev0
+    }
 }
 
 test "detect_orientation_windows accurately recovers all 4 orientations in parallel on real fixture" {
@@ -692,14 +738,16 @@ priv fn read_http_head_str(fd: std.os.Fd) -> str needs { std.sys.Net } {
 }
 
 test "scan_page_jpeg cancels stalled NextDocument immediately and sends eSCL DELETE over TCP" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(local_http_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.ClientFetch(local_http_config()) } {
         let listener = http.listen_on(http.LOOPBACK, 0u16)?
         defer { std.sys.Net.close_quiet(move listener) }
         let port = std.sys.Net.local_port(listener)?
 
-        let streaming = std.sync.Atomic.new<bool>(false)
+        let streaming_ch = std.sync.Channel.new<u8>(1u64)
+        let streaming_sink = streaming_ch.sink()
+        defer std.sync.Sink.release(move streaming_sink)
+        defer std.sync.Channel.release(move streaming_ch)
         let got_delete = std.sync.Atomic.new<bool>(false)
-        let server_done = std.sync.Atomic.new<bool>(false)
         let cancel = std.sync.Shared.new_mutex<bool>(false)
         defer std.sync.Shared.release_mutex(move cancel)
 
@@ -720,6 +768,7 @@ test "scan_page_jpeg cancels stalled NextDocument immediately and sends eSCL DEL
 
         scope {
             let server_task = fork {
+                defer std.sync.Sink.close(streaming_sink)
                 // 1) POST /eSCL/ScanJobs -> 201 Created with Location
                 if (try std.sys.Net.accept(listener)) is .Ok(c1) {
                     let req1 = read_http_head_str(c1)
@@ -741,7 +790,7 @@ test "scan_page_jpeg cancels stalled NextDocument immediately and sends eSCL DEL
                             hdr.push_byte(0xD8u8)
                             hdr.push_byte(0xFFu8)
                             let _ = try std.sys.Net.send(c2, hdr.view_of())
-                            streaming.store(true, std.sync.Ordering.Release)
+                            let _ = streaming_sink.try_send(1u8)
                         }
                         .Some(move c2)
                     }
@@ -762,16 +811,12 @@ test "scan_page_jpeg cancels stalled NextDocument immediately and sends eSCL DEL
                 if move held_conn is .Some(c2) {
                     std.sys.Net.close_quiet(move c2)
                 }
-                server_done.store(true, std.sync.Ordering.Release)
             }
 
             let cancel_task = fork {
                 let c_sh = cancel.share()
                 defer std.sync.Shared.release_mutex(move c_sh)
-                while !streaming.load(std.sync.Ordering.Acquire) && !server_done.load(std.sync.Ordering.Acquire) {
-                    std.sys.Clock.sleep(std.time.millis(10i64))
-                }
-                std.sys.Clock.sleep(std.time.millis(50i64))
+                let _ = try streaming_ch.recv()
                 cancel_ts.store(monotonic_ms(), std.sync.Ordering.Release)
                 std.sync.Shared.with_mutex(c_sh, { mut f => f = true })
             }
@@ -822,4 +867,27 @@ test "extract_active_job_uris selects only Processing and Pending eSCL jobs" {
     assert active.len() == 2u64
     assert active[0u64] == "/eSCL/ScanJobs/live-1"
     assert active[1u64] == "/eSCL/ScanJobs/queued-2"
+}
+
+test "single_instance_mutex_name hashes profile path case-insensitively" {
+    let a = single_instance_mutex_name("C:\\Users\\Alice\\AppData\\Local\\ScanStudio")
+    let b = single_instance_mutex_name("c:\\users\\alice\\appdata\\local\\scanstudio")
+    let c = single_instance_mutex_name("C:\\Temp\\OtherProfile")
+    assert a == b
+    assert a != c
+    assert a.starts_with("Local\\ScanStudio-")
+    assert a.len() == 33u64
+    assert !a.contains("Blood")
+}
+
+test "i18n formats German and English status messages" {
+    assert msg_devices_found(.De, 1u64) == "1 Gerät gefunden."
+    assert msg_devices_found(.De, 2u64) == "2 Geräte gefunden."
+    assert msg_devices_found(.En, 1u64) == "1 device found."
+    assert msg_ocr_progress(.De, 1u64, 3u64) == "OCR · Seite 1 von 3 ..."
+    assert msg_ocr_words_recognized(.De, 1u64) == "1 Wort erkannt"
+    assert msg_ocr_words_recognized(.En, 5u64) == "5 words recognized"
+    assert msg_pages_saved(.De, 2u64, "C:\\a.pdf") == "2 Seiten gespeichert: C:\\a.pdf"
+    assert msg_mcp_failed(.De, "err").starts_with("MCP konnte nicht gestartet werden:")
+    assert msg_mcp_bind_failed(.En, 52743u16).contains("127.0.0.1:52743")
 }

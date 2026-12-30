@@ -72,15 +72,6 @@ pub fn page_display_rgba_from_parts(
     rotated
 }
 
-pub fn page_display_rgba(p: ScanPage, show_ocr: bool) -> image.Image {
-    let empty_words: Vec<RecognizedWord> = []
-    if p.ocr is .Some(o) {
-        page_display_rgba_from_parts(p.preview, p.pixel_width, p.pixel_height, p.adjustments, p.rotation, o.words.view_of(), show_ocr)
-    } else {
-        page_display_rgba_from_parts(p.preview, p.pixel_width, p.pixel_height, p.adjustments, p.rotation, empty_words.view_of(), false)
-    }
-}
-
 priv fn blend_blue_px(mut pixels: Vec<u8>, idx: u64, border: bool) {
     if idx + 2u64 >= pixels.len() { return }
     if border {

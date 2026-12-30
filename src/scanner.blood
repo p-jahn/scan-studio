@@ -568,13 +568,25 @@ pub fn extract_active_job_uris(raw_xml: str) -> Vec<str> {
 }
 
 /// Best-effort cleanup when a scan is canceled while `POST /eSCL/ScanJobs` was in flight:
-/// queries `GET /eSCL/ScannerStatus` for active (`Processing`/`Pending`) `JobUri` entries and sends `DELETE` to abort them.
+/// retries `GET /eSCL/ScannerStatus` briefly in case the printer is still releasing the closed `POST` socket,
+/// then sends `DELETE` to any active (`Processing`/`Pending`) `JobUri`.
 priv fn abort_active_escl_jobs(base: str) needs { http.Client, std.sys.Clock } {
-    let .Some(xml_status) = try_http_get_text(join_url(base, "eSCL/ScannerStatus"), 2_000u64) else { return }
-    let uris = extract_active_job_uris(xml_status)
-    for uri in uris {
-        if (try resolve_job_url(base, uri)) is .Ok(job_url) {
-            delete_escl_job(job_url)
+    let status_url = join_url(base, "eSCL/ScannerStatus")
+    for attempt in 0..3u64 {
+        if try_http_get_text(status_url, 2_000u64) is .Some(xml_status) {
+            let uris = extract_active_job_uris(xml_status)
+            if !uris.is_empty() {
+                for uri in uris {
+                    if (try resolve_job_url(base, uri)) is .Ok(job_url) {
+                        delete_escl_job(job_url)
+                    }
+                }
+                return
+            }
+            // Job may take a brief moment to appear in ScannerStatus if POST just landed.
+        }
+        if attempt + 1u64 < 3u64 {
+            std.sys.Clock.sleep(std.time.millis(150i64))
         }
     }
 }

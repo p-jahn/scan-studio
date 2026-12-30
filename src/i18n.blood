@@ -10,6 +10,67 @@ pub fn t(lang: Lang, key: str) -> str {
     }
 }
 
+pub fn msg_scanning_dpi(lang: Lang, dpi: u32) -> str {
+    match lang {
+        .De => "Seite wird mit ${dpi} DPI gescannt ..."
+        .En => "Scanning page at ${dpi} DPI ..."
+    }
+}
+
+pub fn msg_page_added(lang: Lang, count: u64, rotation: u32) -> str {
+    match lang {
+        .De => if rotation != 0u32 { "Seite ${count} hinzugefügt · ${rotation}°" } else { "Seite ${count} hinzugefügt" }
+        .En => if rotation != 0u32 { "Page ${count} added · ${rotation}°" } else { "Page ${count} added" }
+    }
+}
+
+pub fn msg_devices_found(lang: Lang, count: u64) -> str {
+    match lang {
+        .De => if count == 1u64 { "1 Gerät gefunden." } else { "${count} Geräte gefunden." }
+        .En => if count == 1u64 { "1 device found." } else { "${count} devices found." }
+    }
+}
+
+pub fn msg_ocr_progress(lang: Lang, current: u64, total: u64) -> str {
+    match lang {
+        .De => "OCR · Seite ${current} von ${total} ..."
+        .En => "OCR · page ${current} of ${total} ..."
+    }
+}
+
+pub fn msg_ocr_words_recognized(lang: Lang, count: u64) -> str {
+    match lang {
+        .De => if count == 1u64 { "1 Wort erkannt" } else { "${count} Wörter erkannt" }
+        .En => if count == 1u64 { "1 word recognized" } else { "${count} words recognized" }
+    }
+}
+
+pub fn msg_pages_saved(lang: Lang, count: u64, path: str) -> str {
+    match lang {
+        .De => if count == 1u64 { "1 Seite gespeichert: ${path}" } else { "${count} Seiten gespeichert: ${path}" }
+        .En => if count == 1u64 { "1 page saved: ${path}" } else { "${count} pages saved: ${path}" }
+    }
+}
+
+pub fn msg_mcp_running(lang: Lang, port: u16) -> str {
+    let _ = lang
+    "MCP: http://127.0.0.1:${port}/mcp"
+}
+
+pub fn msg_mcp_failed(lang: Lang, err: str) -> str {
+    match lang {
+        .De => "MCP konnte nicht gestartet werden: ${err}"
+        .En => "MCP could not start: ${err}"
+    }
+}
+
+pub fn msg_mcp_bind_failed(lang: Lang, port: u16) -> str {
+    match lang {
+        .De => "Port 127.0.0.1:${port} konnte nicht gebunden werden. Prüfe, ob der Port bereits belegt ist."
+        .En => "Could not bind 127.0.0.1:${port}. Check whether the port is already in use."
+    }
+}
+
 priv fn t_en(key: str) -> str {
     match key {
         "NoDevice" => "No device selected"
@@ -29,6 +90,7 @@ priv fn t_en(key: str) -> str {
         "EntireGlass" => "Entire glass"
         "AutoRotate" => "Auto-rotate"
         "DetectingOrientation" => "Detecting orientation ..."
+        "AutoRotateFinished" => "Auto-rotate finished"
         "Preview" => "Preview"
         "ScanPage" => "+ Scan page"
         "RotateCw" => "Rotate 90° clockwise"
@@ -90,6 +152,8 @@ priv fn t_en(key: str) -> str {
         "OcrSelectPage" => "Select a collected page to inspect its text."
         "OcrOff" => "OCR off · image-only PDF."
         "OcrRecognizing" => "Recognizing text ..."
+        "DownloadingPaddle" => "Downloading PaddleOCR (ONNX Runtime + PP-OCRv5 models) ..."
+        "PaddleInstalled" => "PaddleOCR installed."
         "RemovedPages" => "Removed pages"
         "RestorePage" => "Restore page"
         "BackgroundHint" => "Pages stay in memory until you quit; removed pages can be restored until the document is saved or replaced."
@@ -97,6 +161,8 @@ priv fn t_en(key: str) -> str {
         "McpPrivacy" => "Authorized clients on 127.0.0.1 can read scans and OCR text, scan pages, edit pages, and export PDFs. No LAN or Internet access is opened."
         "McpCopy" => "Copy connection configuration"
         "McpStopped" => "MCP is off."
+        "McpStarting" => "Starting MCP ..."
+        "McpInvalidToken" => "MCP cannot be enabled: invalid bearer token."
         "McpCopied" => "Connection configuration copied. It contains your private access token."
         "Corrected" => "corrected"
         "TrayOpen" => "Open Scan Studio"
@@ -126,6 +192,7 @@ priv fn t_de(key: str) -> str {
         "EntireGlass" => "Gesamtes Glas"
         "AutoRotate" => "Automatisch drehen"
         "DetectingOrientation" => "Ausrichtung wird erkannt ..."
+        "AutoRotateFinished" => "Automatische Drehung abgeschlossen"
         "Preview" => "Vorschau"
         "ScanPage" => "+ Seite scannen"
         "RotateCw" => "90° im Uhrzeigersinn drehen"
@@ -187,6 +254,8 @@ priv fn t_de(key: str) -> str {
         "OcrSelectPage" => "Gesammelte Seite auswählen, um den Text zu prüfen."
         "OcrOff" => "OCR aus · PDF nur mit Bildern."
         "OcrRecognizing" => "Text wird erkannt ..."
+        "DownloadingPaddle" => "PaddleOCR wird heruntergeladen (ONNX Runtime + PP-OCRv5-Modelle) ..."
+        "PaddleInstalled" => "PaddleOCR installiert."
         "RemovedPages" => "Entfernte Seiten"
         "RestorePage" => "Seite wiederherstellen"
         "BackgroundHint" => "Seiten bleiben bis zum Beenden im Speicher; entfernte Seiten sind bis zum Speichern oder Ersetzen des Dokuments wiederherstellbar."
@@ -194,6 +263,8 @@ priv fn t_de(key: str) -> str {
         "McpPrivacy" => "Autorisierte Clients auf 127.0.0.1 können Scans und OCR-Text lesen, Seiten scannen, bearbeiten und PDFs exportieren. Kein LAN- oder Internetzugriff."
         "McpCopy" => "Verbindungskonfiguration kopieren"
         "McpStopped" => "MCP ist ausgeschaltet."
+        "McpStarting" => "MCP wird gestartet ..."
+        "McpInvalidToken" => "MCP kann nicht aktiviert werden: ungültiges Zugriffstoken."
         "McpCopied" => "Verbindungskonfiguration kopiert. Sie enthält dein privates Zugriffstoken."
         "Corrected" => "korrigiert"
         "TrayOpen" => "Scan Studio öffnen"

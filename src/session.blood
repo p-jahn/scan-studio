@@ -12,6 +12,8 @@ pub struct SessionState {
     pub lang: Lang
     pub doc: ScanDocument
     pub auto_rotate: bool = true
+    pub default_ocr_backend: OcrBackend = .Windows
+    pub default_ocr_language: str = "en-US"
     pub device: Option<PrinterDevice> = .None
     pub capabilities: Option<ScannerCapabilities> = .None
     pub status: Option<DeviceStatus> = .None
@@ -34,6 +36,35 @@ pub fn session_bump_epoch(mut s: SessionState) {
     s.ui_epoch += 1u64
 }
 
+pub fn session_begin_busy(
+    mut s: SessionState,
+    kind: str,
+    msg: str,
+    now_ms: u64,
+    expected_secs: Option<f64> = .None,
+) {
+    s.busy = true
+    s.busy_kind = kind.clone()
+    s.scan_started_ms = now_ms
+    s.scan_expected_secs = expected_secs
+    s.progress_percent = .Some(1u32)
+    s.progress_ratio = .Some(0.01)
+    s.message = msg.clone()
+    session_bump_epoch(mut s)
+}
+
+pub fn session_end_busy(mut s: SessionState, msg: str, final_pct: Option<u32> = .None) {
+    s.busy = false
+    s.busy_kind = ""
+    s.progress_percent = final_pct
+    s.progress_ratio = match final_pct {
+        .Some(p) => .Some(std.num.clamp<f32>(p.to_f32() / 100.0, 0.0, 1.0))
+        .None => .None
+    }
+    s.message = msg.clone()
+    session_bump_epoch(mut s)
+}
+
 pub fn session_new(profile_dir: str, export_dir: str, lang: Lang) -> SessionState needs { std.sys.Fs } {
     let dev = load_device(profile_dir)
     SessionState {
@@ -41,6 +72,7 @@ pub fn session_new(profile_dir: str, export_dir: str, lang: Lang) -> SessionStat
         export_dir: export_dir.clone()
         lang: lang
         doc: doc_new("doc-1")
+        default_ocr_language: session_default_ocr_lang(lang)
         device: dev
         message: t(lang, "StartHint")
     }
@@ -174,22 +206,18 @@ pub fn session_run_scan(
     settings: ScanSettings,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
 ) -> str needs { http.Client, std.sys.Clock, WinPlatform, std.tasks.Tasks } fails { ScanError } {
-    let info_res: Result<(str, ScannerCapabilities, Lang), ScanError> = std.sync.Shared.with_mutex(shared, { mut s =>
+    let now_ms = monotonic_ms()
+    let info_res: Result<(str, ScannerCapabilities, OcrBackend, str), ScanError> = std.sync.Shared.with_mutex(shared, { mut s =>
         if s.busy { return .Err(ScanError { message: "busy: Finish or cancel the current operation first." }) }
         let .Some(dev) = s.device else { return .Err(ScanError { message: "device_offline: No configured device is online." }) }
         let .Some(caps) = s.capabilities else { return .Err(ScanError { message: "device_offline: No configured device is online." }) }
-        s.busy = true
-        s.busy_kind = "scan"
-        s.progress_percent = .Some(1u32)
-        s.progress_ratio = .Some(0.01)
-        s.scan_started_ms = monotonic_ms()
-        s.scan_expected_secs = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings.dpi, settings.color_mode, settings.a4, settings.preview)
-        s.message = if settings.preview { t(s.lang, "ScanningPreview") } else { "Scanning page at ${settings.dpi} DPI ..." }
-        session_bump_epoch(mut s)
-        std.sync.Shared.with_mutex(cancel, { mut f => f = false })
-        .Ok((dev.address.clone(), caps.clone(), s.lang))
+        let exp = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings.dpi, settings.color_mode, settings.a4, settings.preview)
+        let msg = if settings.preview { t(s.lang, "ScanningPreview") } else { msg_scanning_dpi(s.lang, settings.dpi) }
+        session_begin_busy(mut s, "scan", msg, now_ms, exp)
+        .Ok((dev.address.clone(), caps.clone(), s.default_ocr_backend, s.default_ocr_language.clone()))
     })
-    let (addr, caps, lang) = info_res?
+    let (addr, caps, default_backend, default_ocr_lang) = info_res?
+    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
     let _ = WinPlatform.wake_window()
     let res = try scan_page_jpeg(addr, caps, settings, cancel)
     match res {
@@ -199,19 +227,15 @@ pub fn session_run_scan(
                 fail ScanError { message: "Operation canceled." }
             }
             let page_id = std.sync.Shared.with_mutex(shared, { mut s => session_next_page_id(mut s) })
-            let page = try { page_from_jpeg(page_id, move jpeg, settings.dpi, settings.color_mode, session_default_ocr_lang(lang))? } catch {
+            let page = try { page_from_jpeg(page_id, move jpeg, settings.dpi, settings.color_mode, default_ocr_lang)? } catch {
                 _ => {
                     std.sync.Shared.with_mutex(shared, { mut s =>
-                        s.busy = false
-                        s.busy_kind = ""
-                        s.progress_percent = .None
-                        s.progress_ratio = .None
-                        s.message = "Failed to decode scanned JPEG."
-                        session_bump_epoch(mut s)
+                        session_end_busy(mut s, "Failed to decode scanned JPEG.", .None)
                     })
                     fail ScanError { message: "Failed to decode scanned JPEG." }
                 }
             }
+            page.ocr_backend = default_backend
             if settings.auto_rotate && !settings.preview && !is_canceled(cancel) {
                 std.sync.Shared.with_mutex(shared, { mut s =>
                     s.message = t(s.lang, "DetectingOrientation")
@@ -219,7 +243,7 @@ pub fn session_run_scan(
                 })
                 let _ = WinPlatform.wake_window()
                 if (try detect_orientation_windows(page.preview, page.ocr_language)) is .Ok(auto_res) {
-                    if auto_res.rotated {
+                    if auto_res.confident && auto_res.rotated {
                         page.rotation = auto_res.rotation
                     }
                 }
@@ -231,35 +255,23 @@ pub fn session_run_scan(
             let pid = page.id.clone()
             let final_rot = page.rotation
             std.sync.Shared.with_mutex(shared, { mut s =>
-                if settings.preview {
+                let done_msg = if settings.preview {
                     s.quick_preview = .Some(move page)
-                    s.message = t(s.lang, "PreviewFinished")
+                    t(s.lang, "PreviewFinished")
                 } else {
                     doc_add_page(mut s.doc, move page)
                     let count = doc_active_count(s.doc)
-                    s.message = if final_rot != 0u32 {
-                        "Page ${count} added · ${final_rot}°"
-                    } else {
-                        "Page ${count} added"
-                    }
+                    msg_page_added(s.lang, count, final_rot)
                 }
-                s.busy = false
-                s.busy_kind = ""
-                s.progress_percent = .Some(100u32)
-                s.progress_ratio = .Some(1.0)
-                session_bump_epoch(mut s)
+                session_end_busy(mut s, done_msg, .Some(100u32))
             })
             pid
         }
         .Err(err) => {
-            let was_canceled = std.sync.Shared.with_mutex(cancel, { f => f })
+            let was_canceled = is_canceled(cancel)
             std.sync.Shared.with_mutex(shared, { mut s =>
-                s.busy = false
-                s.busy_kind = ""
-                s.progress_percent = .None
-                s.progress_ratio = .None
-                s.message = if was_canceled { t(s.lang, "Canceled") } else { err.message.clone() }
-                session_bump_epoch(mut s)
+                let err_msg = if was_canceled { t(s.lang, "Canceled") } else { err.message.clone() }
+                session_end_busy(mut s, err_msg, .None)
             })
             fail err
         }
@@ -272,11 +284,12 @@ priv enum AutoRotatePageSnap {
 }
 
 /// Detects the upright orientation of an active page via parallel 4-way Windows OCR
-/// and updates `page.rotation` (clearing cached OCR if the rotation changed).
+/// and updates `page.rotation` only when detection is confident (preserving manual rotations on inconclusive pages).
+/// Returns `(previous_rotation, final_rotation, changed, result)`.
 pub fn session_auto_rotate_page(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     page_id: str,
-) -> (u32, AutoRotateResult) needs { WinPlatform, std.tasks.Tasks } fails { OcrError } {
+) -> (u32, u32, bool, AutoRotateResult) needs { WinPlatform, std.tasks.Tasks } fails { OcrError } {
     let snap: AutoRotatePageSnap = std.sync.Shared.with_mutex(shared, { s =>
         let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return .Missing }
         let p = s.doc.pages[idx]
@@ -288,17 +301,20 @@ pub fn session_auto_rotate_page(
     }
     let adjusted = apply_adjustments_rgba(preview, adj)
     let res = detect_orientation_windows(adjusted, ocr_lang)?
-    std.sync.Shared.with_mutex(shared, { mut s =>
-        if doc_find_index(s.doc, page_id, false) is .Some(idx) {
-            if s.doc.pages[idx].adjustments == adj && s.doc.pages[idx].rotation != res.rotation {
-                s.doc.pages[idx].rotation = res.rotation
-                s.doc.pages[idx].ocr = .None
-                doc_touch(mut s.doc)
-                session_bump_epoch(mut s)
-            }
+    let (final_rot, changed): (u32, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
+        let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return (prev_rot, false) }
+        let cur_rot = s.doc.pages[idx].rotation
+        if res.confident && s.doc.pages[idx].adjustments == adj && cur_rot != res.rotation {
+            s.doc.pages[idx].rotation = res.rotation
+            s.doc.pages[idx].ocr = .None
+            doc_touch(mut s.doc)
+            session_bump_epoch(mut s)
+            (res.rotation, true)
+        } else {
+            (cur_rot, false)
         }
     })
-    (prev_rot, res)
+    (prev_rot, final_rot, changed, res)
 }
 
 priv enum OcrPageSnap {
@@ -357,12 +373,7 @@ priv fn is_canceled(cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
 
 priv fn cancel_export_state(shared: std.sync.Shared<std.sync.Mutex<SessionState>>) {
     std.sync.Shared.with_mutex(shared, { mut s =>
-        s.busy = false
-        s.busy_kind = ""
-        s.progress_percent = .None
-        s.progress_ratio = .None
-        s.message = t(s.lang, "Canceled")
-        session_bump_epoch(mut s)
+        session_end_busy(mut s, t(s.lang, "Canceled"), .None)
     })
 }
 
@@ -384,21 +395,16 @@ pub fn session_export_pdf(
     overwrite: bool,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
 ) -> (u64, u64) needs { WinPlatform, std.sys.Fs, std.sys.Clock } fails { PdfExportError } {
+    let now_ms = monotonic_ms()
     let active_res: Result<Vec<str>, PdfExportError> = std.sync.Shared.with_mutex(shared, { mut s =>
         if s.busy { return .Err(PdfExportError { message: "busy: Finish or cancel the current operation first." }) }
         let ids = doc_active_ids(s.doc)
         if ids.is_empty() { return .Err(PdfExportError { message: "The document does not contain any pages yet." }) }
-        s.busy = true
-        s.busy_kind = "export"
-        s.scan_started_ms = monotonic_ms()
-        s.scan_expected_secs = .None
-        s.progress_percent = .Some(1u32)
-        s.progress_ratio = .Some(0.01)
-        s.message = t(s.lang, "SavingPdf")
-        session_bump_epoch(mut s)
+        session_begin_busy(mut s, "export", t(s.lang, "SavingPdf"), now_ms, .None)
         .Ok(ids)
     })
     let active_ids = active_res?
+    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
     let _ = WinPlatform.wake_window()
 
     if include_ocr {
@@ -409,7 +415,7 @@ pub fn session_export_pdf(
             }
             let pid = active_ids[i].clone()
             let needs_ocr = std.sync.Shared.with_mutex(shared, { mut s =>
-                s.message = "OCR · page ${i + 1u64} / ${active_ids.len()} ..."
+                s.message = msg_ocr_progress(s.lang, i + 1u64, active_ids.len())
                 session_bump_epoch(mut s)
                 if doc_find_index(s.doc, pid, false) is .Some(idx) {
                     s.doc.pages[idx].ocr is .None
@@ -421,11 +427,7 @@ pub fn session_export_pdf(
                 let r = try session_run_ocr_page(shared, pid)
                 if r is .Err(e) {
                     std.sync.Shared.with_mutex(shared, { mut s =>
-                        s.busy = false
-                        s.busy_kind = ""
-                        s.progress_percent = .None
-                        s.message = e.message.clone()
-                        session_bump_epoch(mut s)
+                        session_end_busy(mut s, e.message.clone(), .None)
                     })
                     fail PdfExportError { message: e.message }
                 }
@@ -474,11 +476,7 @@ pub fn session_export_pdf(
         let jpg = try { export_page_jpeg(raw_jpg.view_of(), adj, 92u32)? } catch {
             _ => {
                 std.sync.Shared.with_mutex(shared, { mut s =>
-                    s.busy = false
-                    s.busy_kind = ""
-                    s.progress_percent = .None
-                    s.message = "Failed to encode adjusted page image for PDF."
-                    session_bump_epoch(mut s)
+                    session_end_busy(mut s, "Failed to encode adjusted page image for PDF.", .None)
                 })
                 fail PdfExportError { message: "Failed to encode adjusted page image for PDF." }
             }
@@ -505,21 +503,13 @@ pub fn session_export_pdf(
         .Ok(words) => {
             std.sync.Shared.with_mutex(shared, { mut s =>
                 doc_mark_saved(mut s.doc)
-                s.busy = false
-                s.busy_kind = ""
-                s.progress_percent = .None
-                s.message = "${page_count} page(s) saved: ${path}"
-                session_bump_epoch(mut s)
+                session_end_busy(mut s, msg_pages_saved(s.lang, page_count, path), .None)
             })
             (page_count, words)
         }
         .Err(err) => {
             std.sync.Shared.with_mutex(shared, { mut s =>
-                s.busy = false
-                s.busy_kind = ""
-                s.progress_percent = .None
-                s.message = err.message.clone()
-                session_bump_epoch(mut s)
+                session_end_busy(mut s, err.message.clone(), .None)
             })
             fail err
         }

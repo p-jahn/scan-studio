@@ -151,6 +151,7 @@ pub struct UiState {
     // MCP UI state
     pub mcp_settings: LocalMcpSettings
     pub mcp_status: str = ""
+    pub last_mcp_status_epoch: u64 = 0u64
     pub mcp_transport_idx: u64 = 0u64
     pub exe_path: str = "ScanStudio.exe"
 }
@@ -178,7 +179,8 @@ priv fn sync_shown_page_meta(mut u: UiState, p: ScanPage) {
         "Page ${p.number} of ${u.active_pages.len()}"
     }
     let cm = if p.color_mode == "RGB24" { t(u.lang, "Color") } else { t(u.lang, "Grayscale") }
-    u.cur_info = "${p.dpi} DPI · ${cm} · ${p.pixel_width} × ${p.pixel_height} px"
+    let (dw, dh) = rotated_dims(p.pixel_width, p.pixel_height, p.rotation)
+    u.cur_info = "${p.dpi} DPI · ${cm} · ${dw} × ${dh} px"
     u.cur_brightness = p.adjustments.brightness
     u.cur_contrast = p.adjustments.contrast
     u.cur_saturation = p.adjustments.saturation
@@ -198,7 +200,7 @@ priv fn sync_shown_page_meta(mut u: UiState, p: ScanPage) {
         u.cur_ocr_missing = false
     } else if p.ocr is .Some(o) {
         u.cur_ocr_missing = false
-        u.cur_ocr_status = if u.lang is .De { "${o.words.len()} Wörter erkannt" } else { "${o.words.len()} words recognized" }
+        u.cur_ocr_status = msg_ocr_words_recognized(u.lang, o.words.len())
     } else {
         u.cur_ocr_missing = !u.showing_preview
         u.cur_ocr_status = if u.showing_preview { t(u.lang, "OcrSelectPage") } else { t(u.lang, "OcrRecognizing") }
@@ -327,6 +329,8 @@ pub fn sync_ui_from_session(mut u: UiState, shared: std.sync.Shared<std.sync.Mut
             u.cur_pixel_w = 0u32
             u.cur_pixel_h = 0u32
             u.cur_rotation = 0u32
+            u.cur_ocr_backend = s.default_ocr_backend
+            u.cur_ocr_lang = s.default_ocr_language.clone()
             u.cur_ocr_words.clear()
             u.hovered_ocr_idx = .None
             u.hovered_ocr_word = ""
@@ -419,7 +423,7 @@ pub fn draw_app(_win: WinId, s: UiState, mut v: ui.View<UiMsg>) {
                 ui.kit.button(mut v, "choose_dev", t(s.lang, "ChooseDevice"), ui.kit.ButtonStyle { kind: .Secondary, disabled: s.busy }, theme, .OpenPicker)
             }
 
-            // Tabs + subtle status message on the right
+            // Tabs + subtle status message (and fallback Cancel button when busy without an inline cancel button on this tab)
             v.row("tabs_row", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
                 let tab_labels: [str; 3] = [t(s.lang, "ScanTab"), t(s.lang, "Diagnostics"), t(s.lang, "AutomationTab")]
                 accent_tabs(mut v, "main_tabs", tab_labels, s.tab, pal, accent) { idx => .SelectTab(idx) }
@@ -427,6 +431,15 @@ pub fn draw_app(_win: WinId, s: UiState, mut v: ui.View<UiMsg>) {
                 if !s.status_msg.is_empty() {
                     v.text("status_txt", s.status_msg, muted_st)
                     v.describe_live_polite()
+                }
+                let has_inline_cancel = s.tab == 0u64 && (
+                    s.busy_kind == "scan" ||
+                    s.busy_kind == "export" ||
+                    (s.busy_kind == "download" && s.ocr_enabled && s.cur_ocr_backend is .Paddle && !s.paddle_installed)
+                )
+                if s.busy && !has_inline_cancel {
+                    let ratio = s.progress_ratio ?? ((s.progress_pct ?? 1u32).to_f32() / 100.0)
+                    cancel_progress_button(mut v, "hdr_cancel_btn", t(s.lang, "Cancel"), ratio, 160.0, pal, accent, s.dark, .CancelOp)
                 }
             }
 
@@ -638,12 +651,17 @@ priv fn draw_scan_tab(
                         if !s.paddle_error.is_empty() {
                             v.text("pad_err", s.paddle_error, muted_st)
                         }
-                        let dl_lbl = if s.paddle_downloading {
-                            if s.lang is .De { "Lade PaddleOCR ..." } else { "Downloading PaddleOCR ..." }
+                        if s.busy && s.busy_kind == "download" {
+                            let ratio = s.progress_ratio ?? ((s.progress_pct ?? 1u32).to_f32() / 100.0)
+                            cancel_progress_button(mut v, "pad_cancel_btn", t(s.lang, "Cancel"), ratio, right_inner_w, pal, accent, s.dark, .CancelOp)
                         } else {
-                            if s.lang is .De { "PaddleOCR herunterladen" } else { "Download PaddleOCR" }
+                            let dl_lbl = if s.paddle_downloading {
+                                if s.lang is .De { "Lade PaddleOCR ..." } else { "Downloading PaddleOCR ..." }
+                            } else {
+                                if s.lang is .De { "PaddleOCR herunterladen" } else { "Download PaddleOCR" }
+                            }
+                            accent_button(mut v, "pad_dl", dl_lbl, accent, accent_fg, true, true, s.paddle_downloading || s.busy, .DownloadPaddle)
                         }
-                        accent_button(mut v, "pad_dl", dl_lbl, accent, accent_fg, true, true, s.paddle_downloading || s.busy, .DownloadPaddle)
                     }
                     if s.cur_ocr_backend is .Windows || s.paddle_installed {
                         v.row("ocr_act", ui.Box { align: .Center, gap: 6.0 }) { mut v =>

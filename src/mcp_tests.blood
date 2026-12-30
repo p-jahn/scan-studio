@@ -43,12 +43,25 @@ test "mcp json-rpc handles initialize, tools/list, and document_list" {
         let .Some(doc_s) = doc_resp else { return }
         assert doc_s.contains("doc-1")
 
-        // Verify ocr_configure accepts backend + language + pageIds
+        // Verify ocr_configure accepts backend + language + pageIds and updates empty-doc defaults
         let cfg_req = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ocr_configure","arguments":{"documentId":"doc-1","expectedRevision":0,"enabled":true,"backend":"Paddle","language":"de-DE","pageIds":[]}}}"#)
         let cfg_resp = handle_mcp_json_rpc(shared, cancel, cfg_req.view_of())
         let .Some(cfg_s) = cfg_resp else { return }
         assert cfg_s.contains("\"isError\":false")
         assert cfg_s.contains("\"autoRotate\":true")
+        let (def_bk, def_lang): (OcrBackend, str) = std.sync.Shared.with_mutex(shared, { s =>
+            (s.default_ocr_backend, s.default_ocr_language.clone())
+        })
+        assert def_bk is .Paddle
+        assert def_lang == "de-DE"
+        let ui_snap = UiState {
+            lang: .En
+            dark: true
+            mcp_settings: LocalMcpSettings {}
+        }
+        sync_ui_from_session(mut ui_snap, shared)
+        assert ui_snap.cur_ocr_backend is .Paddle
+        assert ui_snap.cur_ocr_lang == "de-DE"
 
         // Verify scan_start requestId deduplication cache hit
         std.sync.Shared.with_mutex(shared, { mut s =>
@@ -114,27 +127,125 @@ test "mcp page_auto_rotate uses Windows OCR regardless of final Paddle backend a
         assert s2.contains("\"isError\":false")
         assert s2.contains("\"rotation\":270")
         assert s2.contains("\"changed\":false")
+        assert s2.contains("\"confident\":true")
+
+        // Malformed pageIds (non-array or non-string element) must error instead of mutating all active pages
+        let bad_req1 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"page_auto_rotate\",\"arguments\":{\"documentId\":\"doc-1\",\"expectedRevision\":${rev1},\"pageIds\":\"page-1\"}}}")
+        let .Some(bs1) = handle_mcp_json_rpc(shared, cancel, bad_req1.view_of()) else { assert false; return }
+        assert bs1.contains("\"isError\":true")
+        assert bs1.contains("invalid_arguments")
+
+        let bad_req2 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"ocr_configure\",\"arguments\":{\"documentId\":\"doc-1\",\"expectedRevision\":${rev1},\"pageIds\":[123]}}}")
+        let .Some(bs2) = handle_mcp_json_rpc(shared, cancel, bad_req2.view_of()) else { assert false; return }
+        assert bs2.contains("\"isError\":true")
+        assert bs2.contains("invalid_arguments")
+    }
+}
+
+test "mcp cancel safety: 202 accepted, notifications/cancelled triggers cancel only when busy, and busy pdf_export preserves cancel" {
+    assert mcp_stdio_is_empty_ok_status(202u16)
+    assert mcp_stdio_is_empty_ok_status(204u16)
+    assert !mcp_stdio_is_empty_ok_status(200u16)
+    assert !mcp_stdio_is_empty_ok_status(500u16)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, WinPlatform, http.Client.Stub(.empty()) } {
+        let sess = session_new(".", ".", .En)
+        let blank_img = image.Image { w: 8u32, h: 8u32, pixels: Vec.filled<u8>(8u64 * 8u64 * 4u64, 255u8) }
+        let blank_jpg = image.jpeg_encode_420(blank_img, 80u32)?
+        doc_add_page(mut sess.doc, page_from_jpeg("page-1", move blank_jpg, 75u32, "RGB24", "en-US")?)
+        let rev = sess.doc.revision
+        let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+        defer std.sync.Shared.release_mutex(move shared)
+        let cancel = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move cancel)
+
+        // notifications/cancelled when idle must not set cancel or alter message to Canceling
+        let notif = std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#)
+        assert handle_mcp_json_rpc(shared, cancel, notif.view_of()) is .None
+        assert !std.sync.Shared.with_mutex(cancel, { f => f })
+
+        // notifications/cancelled while busy sets cancel = true
+        std.sync.Shared.with_mutex(shared, { mut s =>
+            session_begin_busy(mut s, "scan", "Scanning ...", 100u64, .None)
+        })
+        assert handle_mcp_json_rpc(shared, cancel, notif.view_of()) is .None
+        assert std.sync.Shared.with_mutex(cancel, { f => f })
+
+        // Overlapping pdf_export rejected with busy must NOT clear cancel = true
+        let exp_req = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"pdf_export\",\"arguments\":{\"documentId\":\"doc-1\",\"expectedRevision\":${rev},\"path\":\"C:\\\\scans\\\\out.pdf\",\"overwrite\":true}}}")
+        let .Some(exp_s) = handle_mcp_json_rpc(shared, cancel, exp_req.view_of()) else { assert false; return }
+        assert exp_s.contains("\"isError\":true")
+        assert exp_s.contains("busy")
+        assert std.sync.Shared.with_mutex(cancel, { f => f })
     }
 }
 
 test "mcp pdf_export path validation rejects traversal, UNC, device, ADS, DOS names, trailing dots/spaces, and control chars" {
-    validate_pdf_export_path("C:\\Users\\Petru\\scans\\Scan-2026.pdf")?
-    validate_pdf_export_path("D:/docs/report.PDF")?
-    validate_pdf_export_path("C:\\scans\\report..final.pdf")?
+    let _ = normalize_pdf_export_path("C:\\Users\\Petru\\scans\\Scan-2026.pdf")?
+    let _ = normalize_pdf_export_path("D:/docs/report.PDF")?
+    let _ = normalize_pdf_export_path("C:\\scans\\report..final.pdf")?
     let norm = normalize_pdf_export_path("  C:\\scans\\report..final.pdf  ")?
     assert norm == "C:\\scans\\report..final.pdf"
-    assert (try validate_pdf_export_path("C:\\Users\\Petru\\..\\secret.pdf")).is_err()
-    assert (try validate_pdf_export_path("\\\\evil-host\\share\\out.pdf")).is_err()
-    assert (try validate_pdf_export_path("\\\\.\\COM1.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\Users\\Petru\\scans\\run.exe")).is_err()
-    assert (try validate_pdf_export_path("relative\\file.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\scans\\evil.cmd:stream.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\scans\\COM1.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\scans\\con.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\COM9\\out.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\scans \\out.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\scans.\\out.pdf")).is_err()
-    assert (try validate_pdf_export_path("C:\\scans\\bad\nname.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\Users\\Petru\\..\\secret.pdf")).is_err()
+    assert (try normalize_pdf_export_path("\\\\evil-host\\share\\out.pdf")).is_err()
+    assert (try normalize_pdf_export_path("\\\\.\\COM1.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\Users\\Petru\\scans\\run.exe")).is_err()
+    assert (try normalize_pdf_export_path("relative\\file.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\scans\\evil.cmd:stream.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\scans\\COM1.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\scans\\con.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\COM9\\out.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\scans \\out.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\scans.\\out.pdf")).is_err()
+    assert (try normalize_pdf_export_path("C:\\scans\\bad\nname.pdf")).is_err()
+}
+
+test "mcp server loop records bind error when port is occupied instead of spinning" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, WinPlatform } {
+        let blocker = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move blocker) }
+        let busy_port = std.sys.Net.local_port(blocker)?
+
+        let sess = session_new(".", ".", .En)
+        let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+        defer std.sync.Shared.release_mutex(move shared)
+        let cancel = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move cancel)
+        let ctrl = std.sync.Shared.new_mutex<McpControl>(McpControl {
+            enabled: true
+            port: busy_port
+            bearer_token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            shutdown: false
+        })
+        defer release_mcp_ctrl(move ctrl)
+        let wake_ch = std.sync.Channel.new<u8>(4u64)
+        let wake_sink = wake_ch.sink()
+        // Close wake_sink upfront: once run_mcp_http_once hits the bind error and blocks on wake_ch.recv(),
+        // the loop exits immediately instead of spinning.
+        std.sync.Sink.close(wake_sink)
+        defer std.sync.Sink.release(move wake_sink)
+        defer std.sync.Channel.release(move wake_ch)
+
+        scope {
+            let srv = fork {
+                let sh_w = shared.share()
+                let ca_w = cancel.share()
+                let ct_w = ctrl.share()
+                defer std.sync.Shared.release_mutex(move sh_w)
+                defer std.sync.Shared.release_mutex(move ca_w)
+                defer release_mcp_ctrl(move ct_w)
+                run_mcp_server_loop(sh_w, ca_w, ct_w, wake_ch)
+            }
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+
+        let (ep, running, err_msg): (u64, bool, Option<str>) = std.sync.Shared.with_mutex(ctrl, { c =>
+            (c.status_epoch, c.running, c.last_error.clone())
+        })
+        assert ep > 0u64
+        assert !running
+        assert err_msg is .Some(_)
+    }
 }
 
 test "mcp http header auth enforces host, origin, and sha256 constant-time bearer token" {

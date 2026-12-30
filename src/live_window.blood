@@ -39,8 +39,8 @@ pub fn aspect_fit_images_in_decl(
         if pi >= laid.target.len() || pi >= decl.style.len() { continue }
         let pr = laid.target[pi]
         let st_ix = decl.style[pi].to_u64()
-        let pad_x: f32 = 26.0
-        let pad_y: f32 = 26.0
+        let pad_x: f32 = 0.0
+        let pad_y: f32 = 0.0
         if st_ix < decl.styles.len() {
             let st = decl.styles[st_ix]
             let bw = if st.border_w > 0.0 { st.border_w * 2.0 } else { 0.0 }

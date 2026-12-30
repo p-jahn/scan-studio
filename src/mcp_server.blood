@@ -95,11 +95,6 @@ pub fn normalize_pdf_export_path(path: str) -> str fails { PdfExportError } {
     p
 }
 
-/// Validates a user-supplied PDF export path.
-pub fn validate_pdf_export_path(path: str) fails { PdfExportError } {
-    let _ = normalize_pdf_export_path(path)?
-}
-
 priv fn rpc_ok(id_raw: str, result_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
 }
@@ -290,17 +285,41 @@ priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
     try { c.opt_u64(key)? } catch { _ => .None }
 }
 
-priv fn cursor_str_array(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
-    let arr = try { c.field(key)? } catch { _ => return .None }
+/// Parses an optional JSON string array field, distinguishing omitted/null from invalid non-array or non-string values.
+priv fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, str> {
+    let field_opt = match try c.get_field(key) {
+        .Ok(opt) => opt
+        .Err(_) => return .Err("invalid_arguments: Failed to parse ${key}.")
+    }
+    let .Some(arr) = field_opt else { return .Ok(.None) }
+    let kind = match try arr.kind() {
+        .Ok(k) => k
+        .Err(_) => return .Err("invalid_arguments: ${key} must be an array of strings.")
+    }
+    if kind is .Null { return .Ok(.None) }
+    if !(kind is .Array) {
+        return .Err("invalid_arguments: ${key} must be an array of strings.")
+    }
     let items: Vec<str> = []
     let idx: u64 = 0u64
     loop {
         let el = try { arr.index(idx)? } catch { _ => break }
-        let s = try { el.as_str()? } catch { _ => return .None }
+        let s = match try el.as_str() {
+            .Ok(v) => v
+            .Err(_) => return .Err("invalid_arguments: ${key} elements must be strings.")
+        }
         items.push(s)
         idx += 1u64
     }
-    .Some(items)
+    .Ok(.Some(items))
+}
+
+priv fn cursor_req_str_array(c: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    match cursor_opt_str_array(c, key) {
+        .Ok(.Some(v)) => .Ok(v)
+        .Ok(.None) => .Err("Missing ${key}.")
+        .Err(msg) => .Err(msg)
+    }
 }
 
 priv fn extract_rpc_id(raw_bytes: [u8]) -> str {
@@ -404,7 +423,20 @@ pub fn handle_mcp_json_rpc(
         _ => return .Some(rpc_err(id_raw, -32600i64, "Invalid JSON-RPC request."))
     }
 
-    if method == "notifications/initialized" || method == "notifications/cancelled" {
+    if method == "notifications/initialized" {
+        return .None
+    }
+    if method == "notifications/cancelled" {
+        let was_busy = std.sync.Shared.with_mutex(shared, { mut s =>
+            if !s.busy { return false }
+            s.message = t(s.lang, "Canceling")
+            session_bump_epoch(mut s)
+            true
+        })
+        if was_busy {
+            std.sync.Shared.with_mutex(cancel, { mut f => f = true })
+            let _ = WinPlatform.wake_window()
+        }
         return .None
     }
     if method == "initialize" {
@@ -561,7 +593,10 @@ priv fn dispatch_mcp_tool(
         "pages_delete" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
-            let .Some(ids) = cursor_str_array(args, "pageIds") else { return tool_error("Missing pageIds.") }
+            let ids = match cursor_req_str_array(args, "pageIds") {
+                .Ok(v) => v
+                .Err(msg) => return tool_error(msg)
+            }
             let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
                 if s.busy { return (tool_error("busy"), false) }
                 if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
@@ -580,7 +615,10 @@ priv fn dispatch_mcp_tool(
         "pages_restore" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
-            let .Some(ids) = cursor_str_array(args, "pageIds") else { return tool_error("Missing pageIds.") }
+            let ids = match cursor_req_str_array(args, "pageIds") {
+                .Ok(v) => v
+                .Err(msg) => return tool_error(msg)
+            }
             let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
                 if s.busy { return (tool_error("busy"), false) }
                 if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
@@ -599,7 +637,10 @@ priv fn dispatch_mcp_tool(
         "pages_reorder" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
-            let .Some(ids) = cursor_str_array(args, "pageIds") else { return tool_error("Missing pageIds.") }
+            let ids = match cursor_req_str_array(args, "pageIds") {
+                .Ok(v) => v
+                .Err(msg) => return tool_error(msg)
+            }
             let (out, changed): (str, bool) = std.sync.Shared.with_mutex(shared, { mut s =>
                 if s.busy { return (tool_error("busy"), false) }
                 if s.doc.id != doc_id { return (tool_error("document_not_found"), false) }
@@ -660,7 +701,11 @@ priv fn dispatch_mcp_tool(
         "page_auto_rotate" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
             let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
-            let page_ids_opt = cursor_str_array(args, "pageIds")
+            let page_ids_opt = match cursor_opt_str_array(args, "pageIds") {
+                .Ok(v) => v
+                .Err(msg) => return tool_error(msg)
+            }
+            let now_ms = monotonic_ms()
             let start_res: Result<Vec<str>, str> = std.sync.Shared.with_mutex(shared, { mut s =>
                 if s.busy { return .Err("busy") }
                 if s.doc.id != doc_id { return .Err("document_not_found") }
@@ -679,57 +724,46 @@ priv fn dispatch_mcp_tool(
                     _ => doc_active_ids(s.doc)
                 }
                 if target_ids.is_empty() { return .Err("No active pages to auto-rotate.") }
-                s.busy = true
-                s.busy_kind = "auto_rotate"
-                s.scan_started_ms = monotonic_ms()
-                s.scan_expected_secs = .None
-                s.progress_percent = .Some(5u32)
-                s.message = t(s.lang, "DetectingOrientation")
-                session_bump_epoch(mut s)
-                std.sync.Shared.with_mutex(cancel, { mut f => f = false })
+                session_begin_busy(mut s, "auto_rotate", t(s.lang, "DetectingOrientation"), now_ms, .None)
                 .Ok(target_ids)
             })
             let target_ids = match start_res {
                 .Ok(v) => v
                 .Err(msg) => return tool_error(msg)
             }
+            std.sync.Shared.with_mutex(cancel, { mut f => f = false })
             let _ = WinPlatform.wake_window()
             let results_json: Vec<str> = []
             let n_pages = target_ids.len()
             for i in 0..n_pages {
                 if std.sync.Shared.with_mutex(cancel, { f => f }) {
                     std.sync.Shared.with_mutex(shared, { mut s =>
-                        s.busy = false
-                        s.busy_kind = ""
-                        s.progress_percent = .None
-                        s.message = t(s.lang, "Canceled")
-                        session_bump_epoch(mut s)
+                        session_end_busy(mut s, t(s.lang, "Canceled"), .None)
                     })
                     let _ = WinPlatform.wake_window()
                     return tool_error("Operation canceled.")
                 }
                 let pid = target_ids[i].clone()
                 std.sync.Shared.with_mutex(shared, { mut s =>
-                    s.progress_percent = .Some(((i * 100u64) / n_pages).to_u32())
+                    let pct = ((i * 100u64) / n_pages).to_u32()
+                    s.progress_percent = .Some(std.num.max<u32>(1u32, pct))
+                    s.progress_ratio = .Some(std.num.clamp<f32>(pct.to_f32() / 100.0, 0.01, 0.99))
                     s.message = "${t(s.lang, "DetectingOrientation")} (${i + 1u64}/${n_pages})"
                     session_bump_epoch(mut s)
                 })
                 match try session_auto_rotate_page(shared, pid) {
-                    .Ok((prev_rot, auto_res)) => {
-                        let changed_s = if prev_rot != auto_res.rotation { "true" } else { "false" }
+                    .Ok((prev_rot, final_rot, changed, auto_res)) => {
+                        let changed_s = if changed { "true" } else { "false" }
+                        let conf_s = if auto_res.confident { "true" } else { "false" }
                         let score_parts: Vec<str> = []
                         for sc in auto_res.scores {
                             score_parts.push("{\"rotation\":${sc.rotation},\"wordCount\":${sc.word_count},\"cleanWordCount\":${sc.clean_word_count},\"cleanCharCount\":${sc.clean_char_count},\"score\":${sc.score}}")
                         }
-                        results_json.push("{\"pageId\":${json_escape(pid)},\"previousRotation\":${prev_rot},\"rotation\":${auto_res.rotation},\"changed\":${changed_s},\"scores\":[${std.text.join(score_parts, ",")}]}")
+                        results_json.push("{\"pageId\":${json_escape(pid)},\"previousRotation\":${prev_rot},\"rotation\":${final_rot},\"changed\":${changed_s},\"confident\":${conf_s},\"scores\":[${std.text.join(score_parts, ",")}]}")
                     }
                     .Err(e) => {
                         std.sync.Shared.with_mutex(shared, { mut s =>
-                            s.busy = false
-                            s.busy_kind = ""
-                            s.progress_percent = .None
-                            s.message = e.message.clone()
-                            session_bump_epoch(mut s)
+                            session_end_busy(mut s, e.message.clone(), .None)
                         })
                         let _ = WinPlatform.wake_window()
                         return tool_error(e.message)
@@ -737,11 +771,7 @@ priv fn dispatch_mcp_tool(
                 }
             }
             let doc_json = std.sync.Shared.with_mutex(shared, { mut s =>
-                s.busy = false
-                s.busy_kind = ""
-                s.progress_percent = .None
-                s.message = "Auto-rotate finished"
-                session_bump_epoch(mut s)
+                session_end_busy(mut s, t(s.lang, "AutoRotateFinished"), .None)
                 document_info_json(s)
             })
             let _ = WinPlatform.wake_window()
@@ -774,7 +804,10 @@ priv fn dispatch_mcp_tool(
             let enabled_opt = cursor_opt_bool(args, "enabled")
             let lang_opt = cursor_opt_str(args, "language")
             let backend_str_opt = cursor_opt_str(args, "backend")
-            let page_ids_opt = cursor_str_array(args, "pageIds")
+            let page_ids_opt = match cursor_opt_str_array(args, "pageIds") {
+                .Ok(v) => v
+                .Err(msg) => return tool_error(msg)
+            }
             if lang_opt is .Some(l) && l != "de-DE" && l != "en-US" {
                 return tool_error("invalid_language: Use de-DE or en-US.")
             }
@@ -792,6 +825,14 @@ priv fn dispatch_mcp_tool(
                 if s.doc.revision != exp_rev { return (tool_error("revision_conflict"), false) }
                 if enabled_opt is .Some(en) {
                     s.doc.ocr_enabled = en
+                }
+                let applies_to_all = match page_ids_opt {
+                    .Some(pids) => pids.is_empty()
+                    .None => true
+                }
+                if applies_to_all {
+                    if lang_opt is .Some(l) { s.default_ocr_language = l.clone() }
+                    if backend_opt is .Some(bk) { s.default_ocr_backend = bk }
                 }
                 for i in 0..s.doc.pages.len() {
                     if s.doc.pages[i].removed { continue }
@@ -818,55 +859,44 @@ priv fn dispatch_mcp_tool(
         }
         "ocr_run" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
+            let now_ms = monotonic_ms()
             let start_res: Result<Vec<str>, str> = std.sync.Shared.with_mutex(shared, { mut s =>
                 if s.doc.id != doc_id { return .Err("document_not_found") }
                 if s.busy { return .Err("busy") }
                 let ids = doc_active_ids(s.doc)
                 if ids.is_empty() { return .Err("No active pages to recognize.") }
-                s.busy = true
-                s.busy_kind = "ocr"
-                s.scan_started_ms = monotonic_ms()
-                s.scan_expected_secs = .None
-                s.progress_percent = .Some(5u32)
-                s.message = "Recognizing text ..."
-                session_bump_epoch(mut s)
-                std.sync.Shared.with_mutex(cancel, { mut f => f = false })
+                session_begin_busy(mut s, "ocr", t(s.lang, "OcrRecognizing"), now_ms, .None)
                 .Ok(ids)
             })
             let ids = match start_res {
                 .Ok(v) => v
                 .Err(msg) => return tool_error(msg)
             }
+            std.sync.Shared.with_mutex(cancel, { mut f => f = false })
             let _ = WinPlatform.wake_window()
             let total_words: u64 = 0u64
             let n_pages = ids.len()
             for i in 0..n_pages {
                 if std.sync.Shared.with_mutex(cancel, { f => f }) {
                     std.sync.Shared.with_mutex(shared, { mut s =>
-                        s.busy = false
-                        s.busy_kind = ""
-                        s.progress_percent = .None
-                        s.message = t(s.lang, "Canceled")
-                        session_bump_epoch(mut s)
+                        session_end_busy(mut s, t(s.lang, "Canceled"), .None)
                     })
                     let _ = WinPlatform.wake_window()
                     return tool_error("Operation canceled.")
                 }
                 let pid = ids[i].clone()
                 std.sync.Shared.with_mutex(shared, { mut s =>
-                    s.progress_percent = .Some(((i * 100u64) / n_pages).to_u32())
-                    s.message = "OCR · page ${i + 1u64} / ${n_pages} ..."
+                    let pct = ((i * 100u64) / n_pages).to_u32()
+                    s.progress_percent = .Some(std.num.max<u32>(1u32, pct))
+                    s.progress_ratio = .Some(std.num.clamp<f32>(pct.to_f32() / 100.0, 0.01, 0.99))
+                    s.message = msg_ocr_progress(s.lang, i + 1u64, n_pages)
                     session_bump_epoch(mut s)
                 })
                 match try session_run_ocr_page(shared, pid) {
                     .Ok(n) => total_words += n
                     .Err(e) => {
                         std.sync.Shared.with_mutex(shared, { mut s =>
-                            s.busy = false
-                            s.busy_kind = ""
-                            s.progress_percent = .None
-                            s.message = e.message.clone()
-                            session_bump_epoch(mut s)
+                            session_end_busy(mut s, e.message.clone(), .None)
                         })
                         let _ = WinPlatform.wake_window()
                         return tool_error(e.message)
@@ -874,11 +904,7 @@ priv fn dispatch_mcp_tool(
                 }
             }
             std.sync.Shared.with_mutex(shared, { mut s =>
-                s.busy = false
-                s.busy_kind = ""
-                s.progress_percent = .None
-                s.message = "${total_words} word(s) recognized"
-                session_bump_epoch(mut s)
+                session_end_busy(mut s, msg_ocr_words_recognized(s.lang, total_words), .None)
             })
             let _ = WinPlatform.wake_window()
             tool_text_result("{\"state\":\"completed\",\"documentId\":${json_escape(doc_id)},\"wordCount\":${total_words}}", false)
@@ -965,7 +991,6 @@ priv fn dispatch_mcp_tool(
             if !overwrite && (std.sys.Fs.exists(target) ?? false) {
                 return tool_error("file_exists: Target PDF already exists; set overwrite=true to replace.")
             }
-            std.sync.Shared.with_mutex(cancel, { mut f => f = false })
             let exp_res = try session_export_pdf(shared, target, include_ocr, overwrite, cancel)
             let _ = WinPlatform.wake_window()
             match exp_res {
@@ -985,6 +1010,10 @@ priv fn write_stdio_line(line: str) needs { std.sys.Stdio } {
     out.push_str(line)
     out.push_byte('\n')
     let _ = try std.sys.Stdio.write_out(out.view_of())
+}
+
+pub fn mcp_stdio_is_empty_ok_status(status: u16) -> bool {
+    status == 202u16 || status == 204u16
 }
 
 priv fn process_stdio_line(url: str, bearer_token: str, mut line_buf: std.bytes.Bytes) needs { std.sys.Stdio, http.Client } {
@@ -1015,7 +1044,7 @@ priv fn process_stdio_line(url: str, bearer_token: str, mut line_buf: std.bytes.
 
     match try http.Client.execute(req) {
         .Ok(resp) => {
-            if resp.status == 204u16 { return }
+            if mcp_stdio_is_empty_ok_status(resp.status) { return }
             if resp.status != 200u16 {
                 std.sys.Stdio.eprintln("Scan Studio MCP: local server returned HTTP ${resp.status}.")
                 if has_id {
@@ -1183,12 +1212,15 @@ pub struct McpControl {
     pub port: u16
     pub bearer_token: str
     pub shutdown: bool
+    pub running: bool = false
+    pub last_error: Option<str> = .None
+    pub status_epoch: u64 = 0u64
     pub reactor_waker: Option<std.sys.Waker> = .None
 }
 
 pub fn release_mcp_ctrl(move ctrl: std.sync.Shared<std.sync.Mutex<McpControl>>) {
     std.sync.Shared.release_mutex_with(move ctrl, { move c =>
-        let McpControl { enabled: _, port: _, bearer_token: _, shutdown: _, reactor_waker } = move c
+        let McpControl { enabled: _, port: _, bearer_token: _, shutdown: _, running: _, last_error: _, status_epoch: _, reactor_waker } = move c
         match move reactor_waker {
             .Some(w) => w.release()
             .None => {}
@@ -1220,6 +1252,7 @@ priv layer McpStreamApp(
     bearer_token: str,
     job_sink: std.sync.Sink<SseJobReq>,
     active_streams: std.sync.Shared<std.sync.Mutex<Vec<ActiveSseStream>>>,
+    active_job_conn: std.sync.Shared<std.sync.Mutex<Option<http.ConnId>>>,
 ): http.StreamApp needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/mcp", 1u32)?
@@ -1307,6 +1340,21 @@ priv layer McpStreamApp(
             }
             list = kept
         })
+        let is_active_job = std.sync.Shared.with_mutex(active_job_conn, { cur =>
+            if cur is .Some(cid) { cid == id } else { false }
+        })
+        if is_active_job {
+            let was_busy = std.sync.Shared.with_mutex(shared, { mut s =>
+                if !s.busy { return false }
+                s.message = t(s.lang, "Canceling")
+                session_bump_epoch(mut s)
+                true
+            })
+            if was_busy {
+                std.sync.Shared.with_mutex(cancel, { mut f => f = true })
+                let _ = WinPlatform.wake_window()
+            }
+        }
     }
 
     fn on_upgrade_detach(move detached: http.DetachedConn) {
@@ -1315,21 +1363,25 @@ priv layer McpStreamApp(
 }
 
 /// Runs one HTTP/1.1 + SSE MCP server instance on `127.0.0.1:<port>/mcp` until `ctrl` disables or shuts down.
+/// Returns `true` if the server bound and exited cleanly, or `false` if binding/startup failed.
 priv fn run_mcp_http_once(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
     port: u16,
     bearer_token: str,
     ctrl: std.sync.Shared<std.sync.Mutex<McpControl>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, WinPlatform } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls, WinPlatform } {
+    let bound_ok = false
+    let lang = std.sync.Shared.with_mutex(shared, { s => s.lang })
     provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
         let job_ch = std.sync.Channel.new<SseJobReq>(16u64)
         let job_sink = job_ch.sink()
         let done_ch = std.sync.Channel.new<SseJobDone>(0u64)
         let done_sink = done_ch.sink()
         let active_streams = std.sync.Shared.new_mutex<Vec<ActiveSseStream>>([])
+        let active_job_conn = std.sync.Shared.new_mutex<Option<http.ConnId>>(.None)
 
-        provide { McpStreamApp(shared, cancel, port, bearer_token, job_sink, active_streams) } {
+        provide { McpStreamApp(shared, cancel, port, bearer_token, job_sink, active_streams, active_job_conn) } {
             try {
                 let router = http.compile_stream_app()?
                 let listener = http.listen_on(http.LOOPBACK, port)?
@@ -1346,7 +1398,11 @@ priv fn run_mcp_http_once(
                 defer r.close_sockets(t)
                 let main_waker = r.waker()?
                 defer main_waker.release()
+                bound_ok = true
                 let already_stopped = std.sync.Shared.with_mutex(ctrl, { mut c =>
+                    c.running = true
+                    c.last_error = .None
+                    c.status_epoch += 1u64
                     let next_w: Option<std.sys.Waker> = .Some(main_waker.share())
                     let old = std.mem.replace(mut c.reactor_waker, move next_w)
                     match old {
@@ -1355,8 +1411,11 @@ priv fn run_mcp_http_once(
                     }
                     c.shutdown || !c.enabled || c.port != port || c.bearer_token != bearer_token
                 })
+                let _ = WinPlatform.wake_window()
                 defer {
                     std.sync.Shared.with_mutex(ctrl, { mut c =>
+                        c.running = false
+                        c.status_epoch += 1u64
                         let none_w: Option<std.sys.Waker> = .None
                         let old = std.mem.replace(mut c.reactor_waker, move none_w)
                         match old {
@@ -1364,6 +1423,7 @@ priv fn run_mcp_http_once(
                             .None => ()
                         }
                     })
+                    let _ = WinPlatform.wake_window()
                 }
                 if already_stopped {
                     main_waker.wake()
@@ -1373,14 +1433,18 @@ priv fn run_mcp_http_once(
                     let sse_worker = fork {
                         let sh_w = shared.share()
                         let ca_w = cancel.share()
+                        let job_c_w = active_job_conn.share()
                         let worker_waker = main_waker.share()
                         defer std.sync.Shared.release_mutex(move sh_w)
                         defer std.sync.Shared.release_mutex(move ca_w)
+                        defer std.sync.Shared.release_mutex(move job_c_w)
                         defer worker_waker.release()
                         provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
                             loop {
                                 let req = try { job_ch.recv()? } catch { _ => break }
+                                std.sync.Shared.with_mutex(job_c_w, { mut cur => cur = .Some(req.conn_id) })
                                 let res = handle_mcp_json_rpc(sh_w, ca_w, req.body.view_of()) ?? "{}"
+                                std.sync.Shared.with_mutex(job_c_w, { mut cur => cur = .None })
                                 let _ = done_sink.send(SseJobDone { conn_id: req.conn_id, json: res })
                                 worker_waker.wake()
                             }
@@ -1458,15 +1522,28 @@ priv fn run_mcp_http_once(
                         }
                     }
                 }
-            } catch { _ => () }
+            } catch {
+                _ => {
+                    if !bound_ok {
+                        std.sync.Shared.with_mutex(ctrl, { mut c =>
+                            c.running = false
+                            c.last_error = .Some(msg_mcp_bind_failed(lang, port))
+                            c.status_epoch += 1u64
+                        })
+                        let _ = WinPlatform.wake_window()
+                    }
+                }
+            }
         }
 
+        std.sync.Shared.release_mutex(move active_job_conn)
         std.sync.Shared.release_mutex(move active_streams)
         std.sync.Sink.release(move job_sink)
         std.sync.Sink.release(move done_sink)
         std.sync.Channel.release(move job_ch)
         std.sync.Channel.release(move done_ch)
     }
+    bound_ok
 }
 
 /// Manages the local MCP HTTP server lifecycle, live-starting/stopping when `ctrl.enabled` toggles.
@@ -1475,7 +1552,7 @@ pub fn run_mcp_server_loop(
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
     ctrl: std.sync.Shared<std.sync.Mutex<McpControl>>,
     wake_ch: std.sync.Channel<u8>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, WinPlatform } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls, WinPlatform } {
     loop {
         let (en, port, tok, sd): (bool, u16, str, bool) = std.sync.Shared.with_mutex(ctrl, { c =>
             (c.enabled, c.port, c.bearer_token.clone(), c.shutdown)
@@ -1485,9 +1562,14 @@ pub fn run_mcp_server_loop(
             if (try wake_ch.recv()).is_err() { break }
             continue
         }
-        run_mcp_http_once(shared, cancel, port, tok, ctrl)
+        let ok = run_mcp_http_once(shared, cancel, port, tok, ctrl)
         let sd_after = std.sync.Shared.with_mutex(ctrl, { c => c.shutdown })
         if sd_after { break }
-        std.sys.Clock.sleep(std.time.millis(200i64))
+        if !ok {
+            // Wait for user toggle or shutdown instead of spinning on a port-in-use failure.
+            if (try wake_ch.recv()).is_err() { break }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(200i64))
+        }
     }
 }

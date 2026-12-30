@@ -21,8 +21,10 @@ priv fn find_ocr_word_center(
                         }
                     }
                 }
-                let nx = ((chosen.bounds.x + chosen.bounds.width * 0.5) / p.pixel_width.to_f64()).to_f32()
-                let ny = ((chosen.bounds.y + chosen.bounds.height * 0.5) / p.pixel_height.to_f64()).to_f32()
+                let (rw_u, rh_u) = rotated_dims(p.pixel_width, p.pixel_height, p.rotation)
+                if rw_u == 0u32 || rh_u == 0u32 { return .None }
+                let nx = ((chosen.bounds.x + chosen.bounds.width * 0.5) / rw_u.to_f64()).to_f32()
+                let ny = ((chosen.bounds.y + chosen.bounds.height * 0.5) / rh_u.to_f64()).to_f32()
                 return .Some((nx * rect_w, ny * rect_h))
             }
         }
@@ -46,16 +48,33 @@ priv fn run_cli_proof_screenshots(args: [str]) -> u8 needs { std.sys.Host, WinPl
     let ai: u64 = 2u64
     while ai < args.len {
         let a = args[ai].clone()
-        if a == "--lang" && ai + 1u64 < args.len {
+        if a == "--lang" {
+            if ai + 1u64 >= args.len {
+                std.sys.Stdio.eprintln("Missing value for --lang (use en or de).")
+                return 1u8
+            }
             ai += 1u64
             let lv = args[ai].clone()
-            if lv == "en" { lang = .En } else if lv == "de" { lang = .De }
-        } else if a == "--theme" && ai + 1u64 < args.len {
+            if lv == "en" { lang = .En } else if lv == "de" { lang = .De } else {
+                std.sys.Stdio.eprintln("Invalid --lang value '${lv}' (use en or de).")
+                return 1u8
+            }
+        } else if a == "--theme" {
+            if ai + 1u64 >= args.len {
+                std.sys.Stdio.eprintln("Missing value for --theme (use dark or light).")
+                return 1u8
+            }
             ai += 1u64
             let tv = args[ai].clone()
-            if tv == "dark" { dark = true } else if tv == "light" { dark = false }
+            if tv == "dark" { dark = true } else if tv == "light" { dark = false } else {
+                std.sys.Stdio.eprintln("Invalid --theme value '${tv}' (use dark or light).")
+                return 1u8
+            }
         } else if a == "--hover-frames" {
             want_hover_frames = true
+        } else {
+            std.sys.Stdio.eprintln("Unknown option for --proof-screenshots: ${a}")
+            return 1u8
         }
         ai += 1u64
     }
@@ -148,10 +167,12 @@ priv fn run_cli_proof_screenshots(args: [str]) -> u8 needs { std.sys.Host, WinPl
     let shot2 = std.path.join(out_dir, "02-color-adjusted.png")
     let shot3 = std.path.join(out_dir, "03-mcp-tab.png")
     let shot4 = std.path.join(out_dir, "04-scanning-progress.png")
+    let shot5 = std.path.join(out_dir, "05-scanning-100pct.png")
     let ok1 = false
     let ok2 = false
     let ok3 = false
     let ok4 = false
+    let ok5 = false
     let clip_ok = false
     let stage: u64 = 0u64
     let hover_step: u64 = 0u64
@@ -288,7 +309,7 @@ priv fn run_cli_proof_screenshots(args: [str]) -> u8 needs { std.sys.Host, WinPl
             stage = 6u64
         } else if stage == 6u64 {
             let _ = r.with_window(.Main, { mut win =>
-                let _ = win.screenshot(std.path.join(out_dir, "05-scanning-100pct.png"))
+                ok5 = win.screenshot(shot5)
             })
             r.request_quit()
             stage = 7u64
@@ -301,7 +322,8 @@ priv fn run_cli_proof_screenshots(args: [str]) -> u8 needs { std.sys.Host, WinPl
     let _ = try std.sys.Stdio.write_out("  2) ${shot2} ok=${ok2}\n")
     let _ = try std.sys.Stdio.write_out("  3) ${shot3} ok=${ok3}\n")
     let _ = try std.sys.Stdio.write_out("  4) ${shot4} ok=${ok4}\n")
-    if ok1 && ok2 && ok3 && ok4 { 0u8 } else { 1u8 }
+    let _ = try std.sys.Stdio.write_out("  5) ${shot5} ok=${ok5}\n")
+    if ok1 && ok2 && ok3 && ok4 && ok5 { 0u8 } else { 1u8 }
 }
 
 priv fn print_ocr_result(label: str, res: PageOcr, w: u32, h: u32, show_all: bool) needs { std.sys.Stdio } {
@@ -337,7 +359,11 @@ priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.H
             show_all = true
         } else if a == "--auto-rotate" {
             auto_rotate = true
-        } else if a == "--rotate" && i + 1u64 < args.len {
+        } else if a == "--rotate" {
+            if i + 1u64 >= args.len {
+                std.sys.Stdio.eprintln("Missing value for --rotate (use 0, 90, 180, or 270).")
+                return 1u8
+            }
             i += 1u64
             let rv = args[i].clone()
             if rv == "0" {
@@ -352,9 +378,16 @@ priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.H
                 std.sys.Stdio.eprintln("Invalid --rotate value (use 0, 90, 180, or 270).")
                 return 1u8
             }
-        } else if a == "--lang" && i + 1u64 < args.len {
+        } else if a == "--lang" {
+            if i + 1u64 >= args.len {
+                std.sys.Stdio.eprintln("Missing value for --lang (use de-DE or en-US).")
+                return 1u8
+            }
             i += 1u64
             win_lang = args[i].clone()
+        } else {
+            std.sys.Stdio.eprintln("Unknown option for --ocr-test: ${a}")
+            return 1u8
         }
         i += 1u64
     }
@@ -515,7 +548,7 @@ priv fn bg_worker_loop(
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
     cmd_ch: std.sync.Channel<BgCmd>,
     ev_sink: std.sync.Sink<BgEvent>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, WinPlatform } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls, WinPlatform } {
     provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
         loop {
             let cmd = try { cmd_ch.recv()? } catch { _ => break }
@@ -558,39 +591,35 @@ priv fn bg_worker_loop(
                     }
                 }
                 .InstallPaddle => {
-                    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
-                    let pdir = std.sync.Shared.with_mutex(shared, { mut ss =>
-                        ss.busy = true
-                        ss.busy_kind = "download"
-                        ss.scan_started_ms = monotonic_ms()
-                        ss.scan_expected_secs = .None
-                        ss.progress_percent = .Some(10u32)
-                        ss.message = "Downloading PaddleOCR (ONNX Runtime + PP-OCRv5 models) ..."
-                        session_bump_epoch(mut ss)
-                        ss.profile_dir.clone()
+                    let now_ms = monotonic_ms()
+                    let pdir_opt: Option<str> = std.sync.Shared.with_mutex(shared, { mut ss =>
+                        if ss.busy { return .None }
+                        session_begin_busy(mut ss, "download", t(ss.lang, "DownloadingPaddle"), now_ms, .None)
+                        .Some(ss.profile_dir.clone())
                     })
+                    let .Some(pdir) = pdir_opt else {
+                        let _ = ev_sink.try_send(.PaddleInstalled { ok: false, error: .Some("busy: Finish or cancel the current operation first.") })
+                        let _ = WinPlatform.wake_window()
+                        continue
+                    }
+                    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
+                    let _ = WinPlatform.wake_window()
                     let inst_res = provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
                         try install_paddle_ocr(pdir, cancel)
                     }
                     match inst_res {
                         .Ok(_) => {
                             std.sync.Shared.with_mutex(shared, { mut ss =>
-                                ss.busy = false
-                                ss.busy_kind = ""
-                                ss.progress_percent = .Some(100u32)
-                                ss.message = "PaddleOCR installed."
-                                session_bump_epoch(mut ss)
+                                session_end_busy(mut ss, t(ss.lang, "PaddleInstalled"), .Some(100u32))
                             })
                             let _ = ev_sink.try_send(.PaddleInstalled { ok: true, error: .None })
                             let _ = WinPlatform.wake_window()
                         }
                         .Err(e) => {
+                            let was_canceled = std.sync.Shared.with_mutex(cancel, { f => f })
                             std.sync.Shared.with_mutex(shared, { mut ss =>
-                                ss.busy = false
-                                ss.busy_kind = ""
-                                ss.progress_percent = .None
-                                ss.message = e.message.clone()
-                                session_bump_epoch(mut ss)
+                                let err_msg = if was_canceled { t(ss.lang, "Canceled") } else { e.message.clone() }
+                                session_end_busy(mut ss, err_msg, .None)
                             })
                             let _ = ev_sink.try_send(.PaddleInstalled { ok: false, error: .Some(e.message) })
                             let _ = WinPlatform.wake_window()
@@ -598,7 +627,6 @@ priv fn bg_worker_loop(
                     }
                 }
                 .ExportPdf { path, include_ocr } => {
-                    std.sync.Shared.with_mutex(cancel, { mut f => f = false })
                     let _ = try session_export_pdf(shared, path, include_ocr, true, cancel)
                     let _ = ev_sink.try_send(.StatusUpdated)
                     let _ = WinPlatform.wake_window()
@@ -620,14 +648,33 @@ priv fn capture_window_geometry(cur: WindowGeometry) -> WindowGeometry needs { W
     cur
 }
 
-priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std.sys.Host, WinPlatform, ui.WindowHost, std.tasks.Tasks } {
+/// Builds a profile-scoped Windows single-instance mutex name (`Local\ScanStudio-<sha256[..16]>`)
+/// so isolated `LOCALAPPDATA` profiles do not collide with a running tray instance.
+pub fn single_instance_mutex_name(profile_dir: str) -> str {
+    let upper = std.bytes.Bytes.with_capacity(profile_dir.len())
+    for i in 0..profile_dir.len() {
+        let b = profile_dir.byte(i)
+        if b >= 'a' && b <= 'z' {
+            upper.push_byte(b - 32u8)
+        } else {
+            upper.push_byte(b)
+        }
+    }
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(upper.view_of())
+    let hex = std.enc.hex_32(hasher.finish())
+    let id16 = hex[0..16u64]
+    "Local\\ScanStudio-${id16}"
+}
+
+priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std.sys.Host, WinPlatform, ui.WindowHost, std.tasks.Tasks, tls.Tls } {
     let lang: Lang = if detect_german() { .De } else { .En }
     let dark = detect_dark_mode()
     let profile = default_profile_dir()
     let export_dir = default_export_dir()
 
     if fixture_path is .None {
-        let mutex_name = std.bytes.of_str("Local\\ScanStudio-Blood")
+        let mutex_name = std.bytes.of_str(single_instance_mutex_name(profile))
         if WinPlatform.single_instance(mutex_name.view_of()) == 0i32 {
             return 0u8
         }
@@ -662,7 +709,7 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             LocalMcpSettings { enabled: false, port: 52743u16, bearer_token: tok }
         }
     }
-    let mcp_stat = if mcp_cfg.enabled { "MCP: http://127.0.0.1:${mcp_cfg.port}/mcp" } else { t(lang, "McpStopped") }
+    let mcp_stat = if mcp_cfg.enabled { t(lang, "McpStarting") } else { t(lang, "McpStopped") }
 
     let ui_state = UiState {
         lang: lang
@@ -908,6 +955,22 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
             }
 
             let now_ms = monotonic_ms()
+            let (mcp_ep, mcp_run, mcp_err): (u64, bool, Option<str>) = std.sync.Shared.with_mutex(mcp_ctrl, { c =>
+                (c.status_epoch, c.running, c.last_error.clone())
+            })
+            if mcp_ep != ui_state.last_mcp_status_epoch {
+                ui_state.last_mcp_status_epoch = mcp_ep
+                ui_state.mcp_status = if !ui_state.mcp_settings.enabled {
+                    t(ui_state.lang, "McpStopped")
+                } else if mcp_err is .Some(err_txt) {
+                    msg_mcp_failed(ui_state.lang, err_txt)
+                } else if mcp_run {
+                    msg_mcp_running(ui_state.lang, ui_state.mcp_settings.port)
+                } else {
+                    t(ui_state.lang, "McpStopped")
+                }
+                scene.invalidate()
+            }
             let (cur_epoch, cur_busy): (u64, bool) = std.sync.Shared.with_mutex(shared, { ss => (ss.ui_epoch, ss.busy) })
             if cur_epoch != ui_state.last_session_epoch || cur_busy != ui_state.busy {
                 sync_ui_from_session(mut ui_state, shared)
@@ -945,7 +1008,7 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                                     ui_state.picker_status = t(ui_state.lang, "NoDevicesFound")
                                     ui_state.picker_sel = .None
                                 } else {
-                                    ui_state.picker_status = "${ui_state.discovered.len()} device(s) found."
+                                    ui_state.picker_status = msg_devices_found(ui_state.lang, ui_state.discovered.len())
                                     ui_state.picker_sel = .Some(0u64)
                                 }
                             }
@@ -1118,7 +1181,7 @@ priv fn handle_ui_msg(
                     s.picker_open = false
                     let _ = cmd_sink.try_send(.Probe)
                 }
-                .Err(e) => s.picker_status = e.message
+                .Err(_) => s.picker_status = t(s.lang, "InvalidAddress")
             }
         }
         .PickDpi(i) => s.selected_dpi_idx = i
@@ -1146,11 +1209,15 @@ priv fn handle_ui_msg(
             let _ = cmd_sink.try_send(.Scan { settings: ScanSettings { dpi: dpi, color_mode: cm, a4: a4, preview: false, auto_rotate: s.auto_rotate } })
         }
         .CancelOp => {
-            std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })
-            std.sync.Shared.with_mutex(shared, { mut ss =>
+            let was_busy = std.sync.Shared.with_mutex(shared, { mut ss =>
+                if !ss.busy { return false }
                 ss.message = t(ss.lang, "Canceling")
                 session_bump_epoch(mut ss)
+                true
             })
+            if was_busy {
+                std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })
+            }
         }
         .SelectPage(i) => {
             if i < s.active_pages.len() {
@@ -1278,31 +1345,33 @@ priv fn handle_ui_msg(
         }
         .PickOcrBackend(i) => {
             let next_b: OcrBackend = if i == 1u64 { .Paddle } else { .Windows }
-            if s.selected_page_id is .Some(sid) {
-                std.sync.Shared.with_mutex(shared, { mut ss =>
-                    if ss.busy { return }
+            std.sync.Shared.with_mutex(shared, { mut ss =>
+                if ss.busy { return }
+                ss.default_ocr_backend = next_b
+                if s.selected_page_id is .Some(sid) {
                     if doc_find_index(ss.doc, sid, false) is .Some(idx) {
                         ss.doc.pages[idx].ocr_backend = next_b
                         ss.doc.pages[idx].ocr = .None
                         doc_touch(mut ss.doc)
-                        session_bump_epoch(mut ss)
                     }
-                })
-            }
+                }
+                session_bump_epoch(mut ss)
+            })
         }
         .PickOcrLang(i) => {
             let next_l = if i == 0u64 { "de-DE" } else { "en-US" }
-            if s.selected_page_id is .Some(sid) {
-                std.sync.Shared.with_mutex(shared, { mut ss =>
-                    if ss.busy { return }
+            std.sync.Shared.with_mutex(shared, { mut ss =>
+                if ss.busy { return }
+                ss.default_ocr_language = next_l.clone()
+                if s.selected_page_id is .Some(sid) {
                     if doc_find_index(ss.doc, sid, false) is .Some(idx) {
                         ss.doc.pages[idx].ocr_language = next_l
                         ss.doc.pages[idx].ocr = .None
                         doc_touch(mut ss.doc)
-                        session_bump_epoch(mut ss)
                     }
-                })
-            }
+                }
+                session_bump_epoch(mut ss)
+            })
         }
         .DownloadPaddle => {
             if !s.paddle_downloading && !s.busy {
@@ -1323,7 +1392,7 @@ priv fn handle_ui_msg(
         .ToggleMcp => {
             let next_en = !s.mcp_settings.enabled
             if next_en && (try validate_mcp_settings(s.mcp_settings)).is_err() {
-                s.mcp_status = "MCP cannot be enabled: invalid bearer token."
+                s.mcp_status = t(s.lang, "McpInvalidToken")
             } else {
                 s.mcp_settings.enabled = next_en
                 let _ = try save_mcp_settings(profile, s.mcp_settings)
@@ -1331,10 +1400,11 @@ priv fn handle_ui_msg(
                     c.enabled = s.mcp_settings.enabled
                     c.port = s.mcp_settings.port
                     c.bearer_token = s.mcp_settings.bearer_token.clone()
+                    c.last_error = .None
                     if c.reactor_waker is .Some(w) { w.wake() }
                 })
                 let _ = mcp_wake_sink.try_send(1u8)
-                s.mcp_status = if s.mcp_settings.enabled { "MCP: http://127.0.0.1:${s.mcp_settings.port}/mcp" } else { t(s.lang, "McpStopped") }
+                s.mcp_status = if s.mcp_settings.enabled { t(s.lang, "McpStarting") } else { t(s.lang, "McpStopped") }
             }
         }
         .PickMcpTransport(i) => s.mcp_transport_idx = i
@@ -1461,31 +1531,42 @@ priv fn update_page_adj(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, WinPlatform } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, WinPlatform } {
         let args = std.os.args()
-        if args.len() >= 1u64 && args[0u64] == "--mcp-stdio" {
-            return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
-                run_mcp_stdio_bridge(default_profile_dir())
+        if args.len() >= 1u64 {
+            let cmd = args[0u64]
+            if cmd == "--mcp-stdio" {
+                return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+                    run_mcp_stdio_bridge(default_profile_dir())
+                }
             }
-        }
-        if args.len() >= 2u64 && args[0u64] == "--scan-test" {
-            return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
-                run_cli_scan_test(args[1u64])
+            if cmd == "--scan-test" {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: --scan-test <out.pdf>")
+                    return 1u8
+                }
+                return provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
+                    run_cli_scan_test(args[1u64])
+                }
             }
-        }
-        if args.len() >= 2u64 && args[0u64] == "--paddle-test" {
-            return provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
-                run_cli_ocr_test(args.view_of(), "paddle")
+            if cmd == "--paddle-test" {
+                return provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
+                    run_cli_ocr_test(args.view_of(), "paddle")
+                }
             }
-        }
-        if args.len() >= 2u64 && args[0u64] == "--ocr-test" {
-            return provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
-                run_cli_ocr_test(args.view_of(), "both")
+            if cmd == "--ocr-test" {
+                return provide { http.DnsLookup, http.ClientFetch(internet_https_config()) } {
+                    run_cli_ocr_test(args.view_of(), "both")
+                }
             }
-        }
-        if args.len() >= 2u64 && args[0u64] == "--proof-screenshots" {
-            return provide { ui.WindowHost } {
-                run_cli_proof_screenshots(args.view_of())
+            if cmd == "--proof-screenshots" {
+                return provide { ui.WindowHost } {
+                    run_cli_proof_screenshots(args.view_of())
+                }
+            }
+            if cmd == "--fixture" && args.len() < 2u64 {
+                std.sys.Stdio.eprintln("Usage: --fixture <path.jpg>")
+                return 1u8
             }
         }
         let start_hidden = args.len() >= 1u64 && args[0u64] == "--background"
