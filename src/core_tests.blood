@@ -598,3 +598,84 @@ test "linear_scan_progress_ratio runs linearly from 1% to 99%" {
     assert (p100 - 0.99).abs() < 0.0001
     assert (p120 - 0.99).abs() < 0.0001
 }
+
+test "score_ocr_words filters upside-down gibberish and choose_best_orientation guards blank pages" {
+    let b = WordBounds { x: 0.0, y: 0.0, width: 10.0, height: 10.0 }
+    let upright_words: Vec<RecognizedWord> = [
+        RecognizedWord { text: "Zoodirektor", bounds: b },
+        RecognizedWord { text: "Karl-Heinz", bounds: b },
+        RecognizedWord { text: "Größe.", bounds: b },
+        RecognizedWord { text: "2026", bounds: b },
+    ]
+    let upside_down_words: Vec<RecognizedWord> = [
+        RecognizedWord { text: "'31un", bounds: b },
+        RecognizedWord { text: "-1191eo", bounds: b },
+        RecognizedWord { text: "ep•uopsap-00TMMM", bounds: b },
+        RecognizedWord { text: "c:", bounds: b },
+    ]
+    let s0 = score_ocr_words(0u32, upright_words.view_of())
+    let s180 = score_ocr_words(180u32, upside_down_words.view_of())
+    assert s0.word_count == 4u64
+    assert s0.clean_word_count == 3u64
+    assert s180.word_count == 4u64
+    assert s180.clean_word_count == 0u64
+    assert s0.score > s180.score
+
+    // Blank/noise-only scores must stay at 0°
+    let blank_scores: Vec<OrientationScore> = [
+        OrientationScore { rotation: 0u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
+        OrientationScore { rotation: 90u32, word_count: 1u64, clean_word_count: 1u64, clean_char_count: 2u64, score: 5u64 },
+        OrientationScore { rotation: 180u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
+        OrientationScore { rotation: 270u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 },
+    ]
+    let blank_res = choose_best_orientation(move blank_scores)
+    assert blank_res.rotation == 0u32
+    assert !blank_res.rotated
+
+    // Clear winner at 270° must rotate
+    let win_scores: Vec<OrientationScore> = [
+        OrientationScore { rotation: 0u32, word_count: 12u64, clean_word_count: 2u64, clean_char_count: 6u64, score: 20u64 },
+        OrientationScore { rotation: 90u32, word_count: 8u64, clean_word_count: 1u64, clean_char_count: 3u64, score: 12u64 },
+        OrientationScore { rotation: 180u32, word_count: 10u64, clean_word_count: 1u64, clean_char_count: 3u64, score: 14u64 },
+        OrientationScore { rotation: 270u32, word_count: 180u64, clean_word_count: 140u64, clean_char_count: 820u64, score: 740u64 },
+    ]
+    let win_res = choose_best_orientation(move win_scores)
+    assert win_res.rotation == 270u32
+    assert win_res.rotated
+}
+
+test "detect_orientation_windows accurately recovers all 4 orientations in parallel on real fixture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinPlatform } {
+        let jpg1 = std.sys.Fs.read("fixtures/deskjet-2700/page-01-200dpi-gray.jpg")?
+        let (img_upright, _, _) = decode_jpeg_with_fallback(jpg1.view_of(), 1200u32)?
+
+        // 0° upright input -> stays at 0°
+        let r0 = detect_orientation_windows(img_upright, "de-DE")?
+        assert r0.rotation == 0u32
+        assert !r0.rotated
+
+        // 90° CW scanned sheet -> needs 270° CW correction
+        let in90 = rotate_rgba(img_upright, 90u32)
+        let r90 = detect_orientation_windows(in90, "de-DE")?
+        assert r90.rotation == 270u32
+        assert r90.rotated
+
+        // 180° upside-down scanned sheet -> needs 180° correction
+        let in180 = rotate_rgba(img_upright, 180u32)
+        let r180 = detect_orientation_windows(in180, "de-DE")?
+        assert r180.rotation == 180u32
+        assert r180.rotated
+
+        // 270° CW scanned sheet -> needs 90° CW correction
+        let in270 = rotate_rgba(img_upright, 270u32)
+        let r270 = detect_orientation_windows(in270, "de-DE")?
+        assert r270.rotation == 90u32
+        assert r270.rotated
+
+        // Blank white page -> stays at 0°
+        let blank = image.Image { w: 120u32, h: 160u32, pixels: Vec.filled<u8>(120u64 * 160u64 * 4u64, 255u8) }
+        let rb = detect_orientation_windows(blank, "de-DE")?
+        assert rb.rotation == 0u32
+        assert !rb.rotated
+    }
+}

@@ -17,6 +17,7 @@ pub struct ScanSettings {
     pub color_mode: str = "RGB24"
     pub a4: bool = true
     pub preview: bool = false
+    pub auto_rotate: bool = false
 }
 
 @derive(std.Json, Eq, Show)

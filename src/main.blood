@@ -316,9 +316,9 @@ priv fn print_ocr_result(label: str, res: PageOcr, w: u32, h: u32, show_all: boo
     }
 }
 
-priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
+priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client, std.tasks.Tasks } {
     if args.len < 2u64 {
-        std.sys.Stdio.eprintln("Usage: --ocr-test <jpg> [paddle|windows|both] [--rotate 0|90|180|270] [--lang de-DE|en-US] [--all]")
+        std.sys.Stdio.eprintln("Usage: --ocr-test <jpg> [paddle|windows|both] [--rotate 0|90|180|270] [--lang de-DE|en-US] [--auto-rotate] [--all]")
         return 1u8
     }
     let jpg_path = args[1u64].clone()
@@ -326,6 +326,7 @@ priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.H
     let rotation: u32 = 0u32
     let win_lang = if detect_german() { "de-DE" } else { "en-US" }
     let show_all = false
+    let auto_rotate = false
 
     let i: u64 = 2u64
     while i < args.len {
@@ -334,6 +335,8 @@ priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.H
             mode = a
         } else if a == "--all" {
             show_all = true
+        } else if a == "--auto-rotate" {
+            auto_rotate = true
         } else if a == "--rotate" && i + 1u64 < args.len {
             i += 1u64
             let rv = args[i].clone()
@@ -360,6 +363,31 @@ priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.H
         _ => {
             std.sys.Stdio.eprintln("Failed to read ${jpg_path}")
             return 1u8
+        }
+    }
+
+    if auto_rotate {
+        let (img, _, _) = try { decode_jpeg_with_fallback(jpeg.view_of(), 1200u32)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Failed to decode JPEG")
+                return 1u8
+            }
+        }
+        let input_img = rotate_rgba_owned(move img, rotation)
+        let t0 = monotonic_ms()
+        match try detect_orientation_windows(input_img, win_lang) {
+            .Ok(res) => {
+                let elapsed = monotonic_ms() - t0
+                let _ = try std.sys.Stdio.write_out("Auto-rotate (input=${rotation}°, lang=${win_lang}, ${elapsed} ms): detected=${res.rotation}° rotated=${res.rotated}\n")
+                for sc in res.scores {
+                    let _ = try std.sys.Stdio.write_out("  rot=${sc.rotation}°: score=${sc.score} clean_words=${sc.clean_word_count} words=${sc.word_count} clean_chars=${sc.clean_char_count}\n")
+                }
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Auto-rotate failed: ${e.message}")
+                return 1u8
+            }
         }
     }
 
@@ -416,7 +444,7 @@ priv fn run_cli_ocr_test(args: [str], default_mode: str) -> u8 needs { std.sys.H
     if failed { 1u8 } else { 0u8 }
 }
 
-priv fn run_cli_scan_test(out_pdf: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
+priv fn run_cli_scan_test(out_pdf: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client, std.tasks.Tasks } {
     let lang: Lang = if detect_german() { .De } else { .En }
     let profile = default_profile_dir()
     let export_dir = default_export_dir()
@@ -487,7 +515,7 @@ priv fn bg_worker_loop(
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
     cmd_ch: std.sync.Channel<BgCmd>,
     ev_sink: std.sync.Sink<BgEvent>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, WinPlatform } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, WinPlatform } {
     provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
         loop {
             let cmd = try { cmd_ch.recv()? } catch { _ => break }
@@ -1096,11 +1124,18 @@ priv fn handle_ui_msg(
         .PickDpi(i) => s.selected_dpi_idx = i
         .PickColor(i) => s.selected_color_idx = i
         .PickArea(i) => s.selected_area_idx = i
+        .ToggleAutoRotate => {
+            std.sync.Shared.with_mutex(shared, { mut ss =>
+                if ss.busy { return }
+                ss.auto_rotate = !ss.auto_rotate
+                session_bump_epoch(mut ss)
+            })
+        }
         .StartPreview => {
             let desired = if s.selected_color_idx == 0u64 { "RGB24" } else { "Grayscale8" }
             let cm = if s.caps_color_modes.contains(desired) { desired } else { s.caps_color_modes.get_cloned(0u64) ?? "RGB24" }
             let a4 = s.selected_area_idx == 0u64
-            let _ = cmd_sink.try_send(.Scan { settings: ScanSettings { dpi: 75u32, color_mode: cm, a4: a4, preview: true } })
+            let _ = cmd_sink.try_send(.Scan { settings: ScanSettings { dpi: 75u32, color_mode: cm, a4: a4, preview: true, auto_rotate: false } })
             s.showing_preview = true
         }
         .StartScan => {
@@ -1108,7 +1143,7 @@ priv fn handle_ui_msg(
             let desired = if s.selected_color_idx == 0u64 { "RGB24" } else { "Grayscale8" }
             let cm = if s.caps_color_modes.contains(desired) { desired } else { s.caps_color_modes.get_cloned(0u64) ?? "RGB24" }
             let a4 = s.selected_area_idx == 0u64
-            let _ = cmd_sink.try_send(.Scan { settings: ScanSettings { dpi: dpi, color_mode: cm, a4: a4, preview: false } })
+            let _ = cmd_sink.try_send(.Scan { settings: ScanSettings { dpi: dpi, color_mode: cm, a4: a4, preview: false, auto_rotate: s.auto_rotate } })
         }
         .CancelOp => {
             std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })

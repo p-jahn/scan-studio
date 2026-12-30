@@ -11,6 +11,7 @@ pub struct SessionState {
     pub export_dir: str
     pub lang: Lang
     pub doc: ScanDocument
+    pub auto_rotate: bool = true
     pub device: Option<PrinterDevice> = .None
     pub capabilities: Option<ScannerCapabilities> = .None
     pub status: Option<DeviceStatus> = .None
@@ -172,7 +173,7 @@ pub fn session_run_scan(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     settings: ScanSettings,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
-) -> str needs { http.Client, std.sys.Clock, WinPlatform } fails { ScanError } {
+) -> str needs { http.Client, std.sys.Clock, WinPlatform, std.tasks.Tasks } fails { ScanError } {
     let info_res: Result<(str, ScannerCapabilities, Lang), ScanError> = std.sync.Shared.with_mutex(shared, { mut s =>
         if s.busy { return .Err(ScanError { message: "busy: Finish or cancel the current operation first." }) }
         let .Some(dev) = s.device else { return .Err(ScanError { message: "device_offline: No configured device is online." }) }
@@ -207,7 +208,20 @@ pub fn session_run_scan(
                     fail ScanError { message: "Failed to decode scanned JPEG." }
                 }
             }
+            if settings.auto_rotate && !settings.preview {
+                std.sync.Shared.with_mutex(shared, { mut s =>
+                    s.message = t(s.lang, "DetectingOrientation")
+                    session_bump_epoch(mut s)
+                })
+                let _ = WinPlatform.wake_window()
+                if (try detect_orientation_windows(page.preview, page.ocr_language)) is .Ok(auto_res) {
+                    if auto_res.rotated {
+                        page.rotation = auto_res.rotation
+                    }
+                }
+            }
             let pid = page.id.clone()
+            let final_rot = page.rotation
             std.sync.Shared.with_mutex(shared, { mut s =>
                 if settings.preview {
                     s.quick_preview = .Some(move page)
@@ -215,7 +229,11 @@ pub fn session_run_scan(
                 } else {
                     doc_add_page(mut s.doc, move page)
                     let count = doc_active_count(s.doc)
-                    s.message = "Page ${count} added"
+                    s.message = if final_rot != 0u32 {
+                        "Page ${count} added · ${final_rot}°"
+                    } else {
+                        "Page ${count} added"
+                    }
                 }
                 s.busy = false
                 s.busy_kind = ""
@@ -238,6 +256,41 @@ pub fn session_run_scan(
             fail err
         }
     }
+}
+
+priv enum AutoRotatePageSnap {
+    Missing
+    Work(image.Image, ImageAdjustments, u32, str)
+}
+
+/// Detects the upright orientation of an active page via parallel 4-way Windows OCR
+/// and updates `page.rotation` (clearing cached OCR if the rotation changed).
+pub fn session_auto_rotate_page(
+    shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
+    page_id: str,
+) -> (u32, AutoRotateResult) needs { WinPlatform, std.tasks.Tasks } fails { OcrError } {
+    let snap: AutoRotatePageSnap = std.sync.Shared.with_mutex(shared, { s =>
+        let .Some(idx) = doc_find_index(s.doc, page_id, false) else { return .Missing }
+        let p = s.doc.pages[idx]
+        .Work(p.preview.clone(), p.adjustments, p.rotation, p.ocr_language.clone())
+    })
+    let (preview, adj, prev_rot, ocr_lang) = match snap {
+        .Missing => fail OcrError { message: "page_not_found: The page is not in this document." }
+        .Work(img, a, r, l) => (img, a, r, l)
+    }
+    let adjusted = apply_adjustments_rgba(preview, adj)
+    let res = detect_orientation_windows(adjusted, ocr_lang)?
+    std.sync.Shared.with_mutex(shared, { mut s =>
+        if doc_find_index(s.doc, page_id, false) is .Some(idx) {
+            if s.doc.pages[idx].adjustments == adj && s.doc.pages[idx].rotation != res.rotation {
+                s.doc.pages[idx].rotation = res.rotation
+                s.doc.pages[idx].ocr = .None
+                doc_touch(mut s.doc)
+                session_bump_epoch(mut s)
+            }
+        }
+    })
+    (prev_rot, res)
 }
 
 priv enum OcrPageSnap {

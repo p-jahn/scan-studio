@@ -30,6 +30,193 @@ pub struct OcrError {
     pub message: str
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub struct OrientationScore {
+    pub rotation: u32
+    pub word_count: u64
+    pub clean_word_count: u64
+    pub clean_char_count: u64
+    pub score: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AutoRotateResult {
+    pub rotation: u32
+    pub rotated: bool
+    pub scores: Vec<OrientationScore>
+}
+
+priv fn is_outer_word_punct(c: u32) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' ||
+    c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
+    c == '"' || c == '\'' || c == '-' || c == '/' ||
+    c == 0x00ABu32 || c == 0x00BBu32 || c == 0x2018u32 || c == 0x2019u32 ||
+    c == 0x201Au32 || c == 0x201Cu32 || c == 0x201Du32 || c == 0x201Eu32 ||
+    c == 0x2013u32 || c == 0x2014u32
+}
+
+priv fn is_word_letter(c: u32) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+    (c >= 0x00C0u32 && c <= 0x00D6u32) ||
+    (c >= 0x00D8u32 && c <= 0x00F6u32) ||
+    (c >= 0x00F8u32 && c <= 0x024Fu32)
+}
+
+priv fn is_ascii_digit_cp(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Scores recognized OCR words for orientation detection.
+/// Favors clean multi-letter words (filtering upside-down glyph/punctuation noise)
+/// while still using total word count as a tie-breaker.
+pub fn score_ocr_words(rotation: u32, words: [RecognizedWord]) -> OrientationScore {
+    let word_count = words.len
+    let clean_words: u64 = 0u64
+    let clean_chars: u64 = 0u64
+
+    for w in words {
+        let cps: Vec<std.text.Char> = []
+        for ch in w.text.chars() {
+            cps.push(ch)
+        }
+        let lo: u64 = 0u64
+        let hi: u64 = cps.len()
+        while lo < hi && is_outer_word_punct(cps[lo]) {
+            lo += 1u64
+        }
+        while hi > lo && is_outer_word_punct(cps[hi - 1u64]) {
+            hi -= 1u64
+        }
+        if hi <= lo { continue }
+
+        let letters: u64 = 0u64
+        let digits: u64 = 0u64
+        let other: u64 = 0u64
+        for i in lo..hi {
+            let c = cps[i]
+            if is_word_letter(c) {
+                letters += 1u64
+            } else if is_ascii_digit_cp(c) {
+                digits += 1u64
+            } else if c == '-' && i > lo && i + 1u64 < hi && is_word_letter(cps[i - 1u64]) && is_word_letter(cps[i + 1u64]) {
+                // Allow interior hyphen in compound words like "Karl-Heinz"
+            } else {
+                other += 1u64
+            }
+        }
+        if letters >= 2u64 && digits == 0u64 && other == 0u64 {
+            clean_words += 1u64
+            clean_chars += letters
+        }
+    }
+
+    let score = clean_words * 4u64 + word_count
+    OrientationScore {
+        rotation: rotation
+        word_count: word_count
+        clean_word_count: clean_words
+        clean_char_count: clean_chars
+        score: score
+    }
+}
+
+/// Selects the best corrective clockwise rotation (0/90/180/270) from 4 orientation scores.
+/// Keeps `0°` unless another orientation wins by a clear margin, avoiding random rotations on blank or photo-only pages.
+pub fn choose_best_orientation(move scores: Vec<OrientationScore>) -> AutoRotateResult {
+    let base0 = OrientationScore { rotation: 0u32, word_count: 0u64, clean_word_count: 0u64, clean_char_count: 0u64, score: 0u64 }
+    let best = base0
+    let has_best = false
+    for sc in scores {
+        if sc.rotation == 0u32 {
+            base0 = sc
+        }
+        if !has_best ||
+           sc.score > best.score ||
+           (sc.score == best.score && sc.clean_char_count > best.clean_char_count) ||
+           (sc.score == best.score && sc.clean_char_count == best.clean_char_count && sc.word_count > best.word_count) {
+            best = sc
+            has_best = true
+        }
+    }
+    if best.rotation == 0u32 {
+        return AutoRotateResult { rotation: 0u32, rotated: false, scores: move scores }
+    }
+    let has_signal = best.clean_word_count >= 2u64 && best.word_count >= 2u64
+    let beats_base = best.score >= base0.score + 8u64 && (best.score * 100u64 >= base0.score * 120u64)
+    if has_signal && beats_base {
+        AutoRotateResult { rotation: best.rotation, rotated: true, scores: move scores }
+    } else {
+        AutoRotateResult { rotation: 0u32, rotated: false, scores: move scores }
+    }
+}
+
+priv fn fallback_windows_ocr_lang(language: str) -> str {
+    if language == "de-DE" { "en-US" } else { "de-DE" }
+}
+
+priv fn recognize_orientation_windows(
+    src: image.Image,
+    rotation: u32,
+    language: str,
+) -> Result<OrientationScore, OcrError> needs { WinPlatform } {
+    let oriented = rotate_rgba(src, rotation)
+    let w = oriented.w
+    let h = oriented.h
+    let res: Result<PageOcr, OcrError> = match try recognize_rgba_windows(oriented, w, h, language, ImageAdjustments {}, rotation) {
+        .Ok(o) => .Ok(o)
+        .Err(e) => {
+            let fb = fallback_windows_ocr_lang(language)
+            match try recognize_rgba_windows(oriented, w, h, fb, ImageAdjustments {}, rotation) {
+                .Ok(o2) => .Ok(o2)
+                .Err(_) => .Err(e)
+            }
+        }
+    }
+    match res {
+        .Ok(o) => .Ok(score_ocr_words(rotation, o.words.view_of()))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Detects the upright clockwise rotation (0/90/180/270) of an RGBA image by running
+/// Windows OCR concurrently across all 4 orientations via `std.tasks.Tasks`.
+pub fn detect_orientation_windows(
+    src: image.Image,
+    language: str,
+) -> AutoRotateResult needs { WinPlatform, std.tasks.Tasks } fails { OcrError } {
+    if src.w == 0u32 || src.h == 0u32 {
+        fail OcrError { message: "Empty image for orientation detection." }
+    }
+    // Cap detection input at 1200px longest edge so 4-way Windows OCR finishes quickly (~150-250ms).
+    let longest = if src.w >= src.h { src.w } else { src.h }
+    let work = if longest > 1200u32 {
+        let scale = 1200.0 / longest.to_f64()
+        let nw = std.num.max<u32>(1u32, (src.w.to_f64() * scale).to_u64().to_u32())
+        let nh = std.num.max<u32>(1u32, (src.h.to_f64() * scale).to_u64().to_u32())
+        try { image.resize(src, nw, nh)? } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => src.clone()
+        }
+    } else {
+        src.clone()
+    }
+
+    let (r0, r90, r180, r270) = scope {
+        let t0 = fork { recognize_orientation_windows(work, 0u32, language) }
+        let t90 = fork { recognize_orientation_windows(work, 90u32, language) }
+        let t180 = fork { recognize_orientation_windows(work, 180u32, language) }
+        let t270 = fork { recognize_orientation_windows(work, 270u32, language) }
+        (
+            std.tasks.Task.join_ok(move t0),
+            std.tasks.Task.join_ok(move t90),
+            std.tasks.Task.join_ok(move t180),
+            std.tasks.Task.join_ok(move t270),
+        )
+    }
+
+    let scores: Vec<OrientationScore> = [r0?, r90?, r180?, r270?]
+    choose_best_orientation(move scores)
+}
+
 @derive(Copy, Eq, Show)
 pub struct DetBox {
     pub x0: f32

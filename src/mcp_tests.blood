@@ -14,7 +14,7 @@ test "mcp settings validate port and 64-hex token" {
 }
 
 test "mcp json-rpc handles initialize, tools/list, and document_list" {
-    provide { std.sys.Host, WinPlatform, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinPlatform, http.Client.Stub(.empty()) } {
         let sess = session_new(".", ".", .En)
         let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
         defer std.sync.Shared.release_mutex(move shared)
@@ -31,6 +31,8 @@ test "mcp json-rpc handles initialize, tools/list, and document_list" {
         let list_resp = handle_mcp_json_rpc(shared, cancel, list_req.view_of())
         let .Some(list_s) = list_resp else { return }
         assert list_s.contains("scan_start")
+        assert list_s.contains("page_auto_rotate")
+        assert list_s.contains("\"autoRotate\"")
         assert list_s.contains("pdf_export")
         assert list_s.contains("\"documentId\"")
         assert list_s.contains("\"expectedRevision\"")
@@ -46,6 +48,7 @@ test "mcp json-rpc handles initialize, tools/list, and document_list" {
         let cfg_resp = handle_mcp_json_rpc(shared, cancel, cfg_req.view_of())
         let .Some(cfg_s) = cfg_resp else { return }
         assert cfg_s.contains("\"isError\":false")
+        assert cfg_s.contains("\"autoRotate\":true")
 
         // Verify scan_start requestId deduplication cache hit
         std.sync.Shared.with_mutex(shared, { mut s =>
@@ -69,6 +72,48 @@ test "mcp json-rpc handles initialize, tools/list, and document_list" {
         let .Some(conflict_s) = conflict_resp else { return }
         assert conflict_s.contains("\"isError\":true")
         assert conflict_s.contains("request_conflict")
+    }
+}
+
+test "mcp page_auto_rotate uses Windows OCR regardless of final Paddle backend and is idempotent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinPlatform, http.Client.Stub(.empty()) } {
+        let jpg1 = std.sys.Fs.read("fixtures/deskjet-2700/page-01-200dpi-gray.jpg")?
+        let (img_upright, _, _) = decode_jpeg_with_fallback(jpg1.view_of(), 1200u32)?
+        let sideways = rotate_rgba(img_upright, 90u32)
+        let sideways_jpg = image.jpeg_encode_420(sideways, 90u32)?
+
+        let sess = session_new(".", ".", .De)
+        let page = page_from_jpeg("page-1", move sideways_jpg, 200u32, "Grayscale8", "de-DE")?
+        // Explicitly select Paddle as the page's final OCR backend; auto-rotate must still use Windows OCR.
+        page.ocr_backend = .Paddle
+        doc_add_page(mut sess.doc, move page)
+        let rev0 = sess.doc.revision
+
+        let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+        defer std.sync.Shared.release_mutex(move shared)
+        let cancel = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move cancel)
+
+        let req1 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"page_auto_rotate\",\"arguments\":{\"documentId\":\"doc-1\",\"expectedRevision\":${rev0},\"pageIds\":[\"page-1\"]}}}")
+        let resp1 = handle_mcp_json_rpc(shared, cancel, req1.view_of())
+        let .Some(s1) = resp1 else { assert false; return }
+        assert s1.contains("\"isError\":false")
+        assert s1.contains("\"rotation\":270")
+        assert s1.contains("\"changed\":true")
+
+        let (rot1, rev1): (u32, u64) = std.sync.Shared.with_mutex(shared, { s =>
+            (s.doc.pages[0u64].rotation, s.doc.revision)
+        })
+        assert rot1 == 270u32
+        assert rev1 > rev0
+
+        // Second call must be idempotent (keeps 270°, changed == false)
+        let req2 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"page_auto_rotate\",\"arguments\":{\"documentId\":\"doc-1\",\"expectedRevision\":${rev1}}}}")
+        let resp2 = handle_mcp_json_rpc(shared, cancel, req2.view_of())
+        let .Some(s2) = resp2 else { assert false; return }
+        assert s2.contains("\"isError\":false")
+        assert s2.contains("\"rotation\":270")
+        assert s2.contains("\"changed\":false")
     }
 }
 

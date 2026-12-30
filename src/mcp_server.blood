@@ -135,7 +135,8 @@ priv fn document_info_json(s: SessionState) -> str {
     }
     let dirty_s = if s.doc.dirty { "true" } else { "false" }
     let ocr_s = if s.doc.ocr_enabled { "true" } else { "false" }
-    "{\"documentId\":${json_escape(s.doc.id)},\"revision\":${s.doc.revision},\"dirty\":${dirty_s},\"ocrEnabled\":${ocr_s},\"pages\":[${std.text.join(active_parts, ",")}],\"removedPages\":[${std.text.join(removed_parts, ",")}],\"exportDirectory\":${json_escape(s.export_dir)}}"
+    let auto_rot_s = if s.auto_rotate { "true" } else { "false" }
+    "{\"documentId\":${json_escape(s.doc.id)},\"revision\":${s.doc.revision},\"dirty\":${dirty_s},\"ocrEnabled\":${ocr_s},\"autoRotate\":${auto_rot_s},\"pages\":[${std.text.join(active_parts, ",")}],\"removedPages\":[${std.text.join(removed_parts, ",")}],\"exportDirectory\":${json_escape(s.export_dir)}}"
 }
 
 @derive(Copy, std.JsonSchema)
@@ -171,6 +172,15 @@ priv struct McpScanStartArgs {
     pub color_mode: Option<str> = .None
     pub a4: Option<bool> = .None
     pub preview: Option<bool> = .None
+    pub auto_rotate: Option<bool> = .None
+}
+
+@derive(std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+priv struct McpPageAutoRotateArgs {
+    pub document_id: str
+    pub expected_revision: i64
+    pub page_ids: Option<Vec<str>> = .None
 }
 
 @derive(std.JsonSchema)
@@ -248,11 +258,12 @@ priv fn mcp_tools_list_json() -> str {
     push_tool_schema<McpEmptyArgs>(mut b, "document_list", "List the shared current document ID and revision.", false)
     push_tool_schema<McpDocIdArgs>(mut b, "document_get", "Read active and removed pages, settings, and revision.", false)
     push_tool_schema<McpDocCreateArgs>(mut b, "document_create", "Start a new shared document.", false)
-    push_tool_schema<McpScanStartArgs>(mut b, "scan_start", "Physically scan one sheet and append it to the document.", false)
+    push_tool_schema<McpScanStartArgs>(mut b, "scan_start", "Physically scan one sheet and append it to the document. Set autoRotate (defaults to the session toggle) to detect upright orientation via parallel 4-way Windows OCR.", false)
     push_tool_schema<McpPagesMutationArgs>(mut b, "pages_delete", "Move active pages to the recycle bin.", false)
     push_tool_schema<McpPagesMutationArgs>(mut b, "pages_restore", "Restore removed pages from the recycle bin.", false)
     push_tool_schema<McpPagesMutationArgs>(mut b, "pages_reorder", "Set PDF page order.", false)
     push_tool_schema<McpPageAdjustArgs>(mut b, "page_adjust", "Adjust brightness, contrast, saturation (-100..100), or rotation (0/90/180/270).", false)
+    push_tool_schema<McpPageAutoRotateArgs>(mut b, "page_auto_rotate", "Auto-detect and apply upright rotation (0/90/180/270) on selected or all active pages using parallel 4-orientation Windows OCR.", false)
     push_tool_schema<McpPagePreviewArgs>(mut b, "page_get_preview", "Return an existing page as a JPEG preview image.", false)
     push_tool_schema<McpOcrConfigureArgs>(mut b, "ocr_configure", "Enable/disable OCR and set page OCR backend (Windows or Paddle) and language (de-DE or en-US) for selected or all active pages.", false)
     push_tool_schema<McpDocIdArgs>(mut b, "ocr_run", "Recognize text on active pages using the configured local OCR engine (Windows OCR or PaddleOCR).", false)
@@ -307,7 +318,7 @@ priv fn classify_blocking_tool(raw_bytes: [u8]) -> Option<Option<str>> {
     if method != "tools/call" { return .None }
     let params = try { c.field("params")? } catch { _ => return .None }
     let name = try { params.field("name")?.as_str()? } catch { _ => return .None }
-    let is_blocking = if name == "scan_start" || name == "ocr_run" || name == "pdf_export" {
+    let is_blocking = if name == "scan_start" || name == "ocr_run" || name == "pdf_export" || name == "page_auto_rotate" {
         true
     } else if name == "device_get_status" {
         if (try params.field("arguments")) is .Ok(args_c) {
@@ -386,7 +397,7 @@ pub fn handle_mcp_json_rpc(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
     body: [u8],
-) -> Option<str> needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let cur = std.json.Cursor.new(body)
     let id_raw = extract_rpc_id(body)
     let method = try { cur.field("method")?.as_str()? } catch {
@@ -429,7 +440,7 @@ priv fn dispatch_mcp_tool(
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
     name: str,
     args: std.json.Cursor,
-) -> str needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock } {
+) -> str needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match name {
         "device_get_status" => {
             if cursor_opt_bool(args, "refresh") ?? false {
@@ -491,32 +502,45 @@ priv fn dispatch_mcp_tool(
             let dpi = (cursor_opt_u64(args, "dpi") ?? (if preview { 75u64 } else { 300u64 })).to_u32()
             let color_mode = cursor_opt_str(args, "colorMode") ?? "RGB24"
             let a4 = cursor_opt_bool(args, "a4") ?? true
-            let sig = "${doc_id}:${dpi}:${color_mode}:${a4}:${preview}"
+            let auto_rotate_arg = cursor_opt_bool(args, "autoRotate")
 
-            let (doc_ok, conflict, cached_opt): (bool, bool, Option<str>) = std.sync.Shared.with_mutex(shared, { s =>
-                if s.doc.id != doc_id { return (false, false, .None) }
+            let (doc_ok, conflict, cached_opt, auto_rotate): (bool, bool, Option<str>, bool) = std.sync.Shared.with_mutex(shared, { s =>
+                if s.doc.id != doc_id { return (false, false, .None, false) }
+                let eff_auto_rot = if preview { false } else { auto_rotate_arg ?? s.auto_rotate }
+                let sig = "${doc_id}:${dpi}:${color_mode}:${a4}:${preview}:${eff_auto_rot}"
                 if req_id_opt is .Some(rid) && !rid.is_empty() {
                     for entry in s.scan_requests {
                         if entry.request_id == rid {
                             if !entry.signature.is_empty() && entry.signature != sig {
-                                return (true, true, .None)
+                                return (true, true, .None, eff_auto_rot)
                             }
-                            return (true, false, .Some(entry.result_json.clone()))
+                            return (true, false, .Some(entry.result_json.clone()), eff_auto_rot)
                         }
                     }
                 }
-                (true, false, .None)
+                (true, false, .None, eff_auto_rot)
             })
             if !doc_ok { return tool_error("document_not_found") }
             if conflict { return tool_error("request_conflict: requestId already used with different scan settings.") }
             if cached_opt is .Some(cached_json) {
                 return tool_text_result(cached_json, false)
             }
-            let r = try session_run_scan(shared, ScanSettings { dpi: dpi, color_mode: color_mode, a4: a4, preview: preview }, cancel)
+            let sig = "${doc_id}:${dpi}:${color_mode}:${a4}:${preview}:${auto_rotate}"
+            let r = try session_run_scan(shared, ScanSettings { dpi: dpi, color_mode: color_mode, a4: a4, preview: preview, auto_rotate: auto_rotate }, cancel)
             match r {
                 .Ok(page_id) => {
+                    let final_rot: u32 = std.sync.Shared.with_mutex(shared, { s =>
+                        if preview {
+                            if s.quick_preview is .Some(qp) { qp.rotation } else { 0u32 }
+                        } else if doc_find_index(s.doc, page_id, false) is .Some(idx) {
+                            s.doc.pages[idx].rotation
+                        } else {
+                            0u32
+                        }
+                    })
                     let prev_s = if preview { "true" } else { "false" }
-                    let res_json = "{\"state\":\"completed\",\"result\":{\"documentId\":${json_escape(doc_id)},\"pageId\":${json_escape(page_id)},\"preview\":${prev_s}}}"
+                    let auto_s = if auto_rotate { "true" } else { "false" }
+                    let res_json = "{\"state\":\"completed\",\"result\":{\"documentId\":${json_escape(doc_id)},\"pageId\":${json_escape(page_id)},\"preview\":${prev_s},\"autoRotate\":${auto_s},\"rotation\":${final_rot}}}"
                     if req_id_opt is .Some(rid) && !rid.is_empty() {
                         std.sync.Shared.with_mutex(shared, { mut s =>
                             if s.scan_requests.len() >= 128u64 {
@@ -632,6 +656,96 @@ priv fn dispatch_mcp_tool(
             })
             if changed { let _ = WinPlatform.wake_window() }
             out
+        }
+        "page_auto_rotate" => {
+            let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
+            let .Some(exp_rev) = cursor_opt_u64(args, "expectedRevision") else { return tool_error("Missing expectedRevision.") }
+            let page_ids_opt = cursor_str_array(args, "pageIds")
+            let start_res: Result<Vec<str>, str> = std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.busy { return .Err("busy") }
+                if s.doc.id != doc_id { return .Err("document_not_found") }
+                if s.doc.revision != exp_rev { return .Err("revision_conflict") }
+                let target_ids: Vec<str> = match page_ids_opt {
+                    .Some(pids) if !pids.is_empty() => {
+                        let uniq: Vec<str> = []
+                        for pid in pids {
+                            if doc_find_index(s.doc, pid, false) is .None {
+                                return .Err("page_not_found: ${pid}")
+                            }
+                            if !uniq.contains(pid) { uniq.push(pid.clone()) }
+                        }
+                        uniq
+                    }
+                    _ => doc_active_ids(s.doc)
+                }
+                if target_ids.is_empty() { return .Err("No active pages to auto-rotate.") }
+                s.busy = true
+                s.busy_kind = "auto_rotate"
+                s.scan_started_ms = monotonic_ms()
+                s.scan_expected_secs = .None
+                s.progress_percent = .Some(5u32)
+                s.message = t(s.lang, "DetectingOrientation")
+                session_bump_epoch(mut s)
+                std.sync.Shared.with_mutex(cancel, { mut f => f = false })
+                .Ok(target_ids)
+            })
+            let target_ids = match start_res {
+                .Ok(v) => v
+                .Err(msg) => return tool_error(msg)
+            }
+            let _ = WinPlatform.wake_window()
+            let results_json: Vec<str> = []
+            let n_pages = target_ids.len()
+            for i in 0..n_pages {
+                if std.sync.Shared.with_mutex(cancel, { f => f }) {
+                    std.sync.Shared.with_mutex(shared, { mut s =>
+                        s.busy = false
+                        s.busy_kind = ""
+                        s.progress_percent = .None
+                        s.message = t(s.lang, "Canceled")
+                        session_bump_epoch(mut s)
+                    })
+                    let _ = WinPlatform.wake_window()
+                    return tool_error("Operation canceled.")
+                }
+                let pid = target_ids[i].clone()
+                std.sync.Shared.with_mutex(shared, { mut s =>
+                    s.progress_percent = .Some(((i * 100u64) / n_pages).to_u32())
+                    s.message = "${t(s.lang, "DetectingOrientation")} (${i + 1u64}/${n_pages})"
+                    session_bump_epoch(mut s)
+                })
+                match try session_auto_rotate_page(shared, pid) {
+                    .Ok((prev_rot, auto_res)) => {
+                        let changed_s = if prev_rot != auto_res.rotation { "true" } else { "false" }
+                        let score_parts: Vec<str> = []
+                        for sc in auto_res.scores {
+                            score_parts.push("{\"rotation\":${sc.rotation},\"wordCount\":${sc.word_count},\"cleanWordCount\":${sc.clean_word_count},\"cleanCharCount\":${sc.clean_char_count},\"score\":${sc.score}}")
+                        }
+                        results_json.push("{\"pageId\":${json_escape(pid)},\"previousRotation\":${prev_rot},\"rotation\":${auto_res.rotation},\"changed\":${changed_s},\"scores\":[${std.text.join(score_parts, ",")}]}")
+                    }
+                    .Err(e) => {
+                        std.sync.Shared.with_mutex(shared, { mut s =>
+                            s.busy = false
+                            s.busy_kind = ""
+                            s.progress_percent = .None
+                            s.message = e.message.clone()
+                            session_bump_epoch(mut s)
+                        })
+                        let _ = WinPlatform.wake_window()
+                        return tool_error(e.message)
+                    }
+                }
+            }
+            let doc_json = std.sync.Shared.with_mutex(shared, { mut s =>
+                s.busy = false
+                s.busy_kind = ""
+                s.progress_percent = .None
+                s.message = "Auto-rotate finished"
+                session_bump_epoch(mut s)
+                document_info_json(s)
+            })
+            let _ = WinPlatform.wake_window()
+            tool_text_result("{\"state\":\"completed\",\"document\":${doc_json},\"results\":[${std.text.join(results_json, ",")}]}", false)
         }
         "page_get_preview" => {
             let .Some(doc_id) = cursor_opt_str(args, "documentId") else { return tool_error("Missing documentId.") }
@@ -1106,7 +1220,7 @@ priv layer McpStreamApp(
     bearer_token: str,
     job_sink: std.sync.Sink<SseJobReq>,
     active_streams: std.sync.Shared<std.sync.Mutex<Vec<ActiveSseStream>>>,
-): http.StreamApp needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+): http.StreamApp needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/mcp", 1u32)?
     }

@@ -16,6 +16,7 @@ pub enum UiMsg {
     PickDpi(u64)
     PickColor(u64)
     PickArea(u64)
+    ToggleAutoRotate
     StartPreview
     StartScan
     CancelOp
@@ -109,6 +110,7 @@ pub struct UiState {
     pub progress_ratio: Option<f32> = .None
     pub doc_dirty: bool = false
     pub ocr_enabled: bool = true
+    pub auto_rotate: bool = true
     pub active_pages: Vec<PageSummary> = []
     pub removed_pages: Vec<PageSummary> = []
     pub last_session_epoch: u64 = 0u64
@@ -273,6 +275,7 @@ pub fn sync_ui_from_session(mut u: UiState, shared: std.sync.Shared<std.sync.Mut
         u.progress_ratio = s.progress_ratio
         u.doc_dirty = s.doc.dirty
         u.ocr_enabled = s.doc.ocr_enabled
+        u.auto_rotate = s.auto_rotate
 
         let prev_active_len = u.active_pages.len()
         u.active_pages.clear()
@@ -542,6 +545,8 @@ priv fn draw_scan_tab(
                     v.text("area_lbl", t(s.lang, "ScanArea"), muted_st)
                     let area_labels: [str; 2] = ["A4", t(s.lang, "EntireGlass")]
                     accent_segments(mut v, "area_seg", area_labels, s.selected_area_idx, pal) { i => .PickArea(i) }
+
+                    accent_switch(mut v, "auto_rot_sw", t(s.lang, "AutoRotate"), s.auto_rotate, pal, accent, .ToggleAutoRotate)
 
                     ui.kit.divider_h(mut v, "scan_div", theme)
                     ui.kit.button(mut v, "preview_btn", t(s.lang, "Preview"), ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !can_scan }, theme, .StartPreview)
