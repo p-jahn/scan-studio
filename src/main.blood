@@ -1148,7 +1148,7 @@ priv fn handle_ui_msg(
         .CancelOp => {
             std.sync.Shared.with_mutex(cancel_shared, { mut f => f = true })
             std.sync.Shared.with_mutex(shared, { mut ss =>
-                ss.message = t(ss.lang, "Canceled")
+                ss.message = t(ss.lang, "Canceling")
                 session_bump_epoch(mut ss)
             })
         }

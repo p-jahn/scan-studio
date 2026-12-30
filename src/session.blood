@@ -194,6 +194,10 @@ pub fn session_run_scan(
     let res = try scan_page_jpeg(addr, caps, settings, cancel)
     match res {
         .Ok(jpeg) => {
+            if is_canceled(cancel) {
+                cancel_export_state(shared)
+                fail ScanError { message: "Operation canceled." }
+            }
             let page_id = std.sync.Shared.with_mutex(shared, { mut s => session_next_page_id(mut s) })
             let page = try { page_from_jpeg(page_id, move jpeg, settings.dpi, settings.color_mode, session_default_ocr_lang(lang))? } catch {
                 _ => {
@@ -208,7 +212,7 @@ pub fn session_run_scan(
                     fail ScanError { message: "Failed to decode scanned JPEG." }
                 }
             }
-            if settings.auto_rotate && !settings.preview {
+            if settings.auto_rotate && !settings.preview && !is_canceled(cancel) {
                 std.sync.Shared.with_mutex(shared, { mut s =>
                     s.message = t(s.lang, "DetectingOrientation")
                     session_bump_epoch(mut s)
@@ -219,6 +223,10 @@ pub fn session_run_scan(
                         page.rotation = auto_res.rotation
                     }
                 }
+            }
+            if is_canceled(cancel) {
+                cancel_export_state(shared)
+                fail ScanError { message: "Operation canceled." }
             }
             let pid = page.id.clone()
             let final_rot = page.rotation

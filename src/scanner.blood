@@ -449,13 +449,144 @@ priv fn resolve_job_url(base: str, location: str) -> str fails { ScanError } {
     norm_full
 }
 
+priv fn is_scan_canceled(cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(cancel, { f => f })
+}
+
+/// Sleeps up to `total_ms` milliseconds in short increments, returning `true` immediately if canceled.
+priv fn sleep_cancellable(total_ms: u64, cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> bool needs { std.sys.Clock } {
+    let rem = total_ms
+    while rem > 0u64 {
+        if is_scan_canceled(cancel) { return true }
+        let step = if rem > 30u64 { 30u64 } else { rem }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        rem -= step
+    }
+    is_scan_canceled(cancel)
+}
+
+/// Executes an HTTP request inside a dedicated inner `scope` so setting `cancel` immediately
+/// cancels the forked task (waking blocked socket polls with `ECANCELED` and closing the socket)
+/// without cancelling the caller's outer scope (allowing cleanup `DELETE` requests to run).
+priv fn execute_cancellable(
+    req: http.ClientRequest,
+    cancel: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> Option<Result<http.ClientResponse, http.ClientError>> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if is_scan_canceled(cancel) { return .None }
+    let out: Option<Result<http.ClientResponse, http.ClientError>> = .None
+    scope {
+        let req_task = fork { try http.Client.execute(req) }
+        while !std.tasks.Task.is_finished(req_task) {
+            if is_scan_canceled(cancel) {
+                std.tasks.Task.cancel(move req_task)
+                return .None
+            }
+            std.sys.Clock.sleep(std.time.millis(25i64))
+        }
+        out = .Some(std.tasks.Task.join_ok(move req_task))
+    }
+    out
+}
+
+/// Sends `DELETE <job_url>` to abort/clean up an eSCL scan job on the scanner.
+/// Retries briefly in case the printer's embedded HTTP server is still releasing a just-closed `NextDocument` socket.
+priv fn delete_escl_job(job_url: str) needs { http.Client, std.sys.Clock } {
+    if job_url.is_empty() { return }
+    for attempt in 0..3u64 {
+        let del = http.ClientRequest.delete(job_url)
+            .with_timeout(http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 3_000u64, total_ms: 4_000u64, idle_ms: 3_000u64 })
+        match try http.Client.execute(del) {
+            .Ok(resp) => {
+                // 200/204 = deleted, 404 = already gone; retry briefly on 503/409 busy.
+                if (resp.status >= 200u16 && resp.status < 300u16) || resp.status == 404u16 {
+                    return
+                }
+            }
+            .Err(_) => {}
+        }
+        if attempt + 1u64 < 3u64 {
+            std.sys.Clock.sleep(std.time.millis(150i64))
+        }
+    }
+}
+
+/// Extracts `<pwg:JobUri>` values from eSCL `ScannerStatus` XML only for active (`Processing` or `Pending`) jobs.
+pub fn extract_active_job_uris(raw_xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let sc = xml.Scanner.new()
+    let raw_bytes = std.bytes.of_str(raw_xml)
+    sc.push(raw_bytes.view_of())
+    sc.finish()
+    let in_job = false
+    let cur_text = std.bytes.Bytes.new()
+    let cur_uri = ""
+    let cur_state = ""
+    loop {
+        let step = try { sc.next()? } catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break
+        }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let local = slice_str(token.local(buf))
+                        if local == "JobInfo" {
+                            in_job = true
+                            cur_uri = ""
+                            cur_state = ""
+                        }
+                        cur_text.clear()
+                    }
+                    .Text => {
+                        if in_job { cur_text.push_bytes(token.content(buf)) }
+                    }
+                    .EndTag => {
+                        let local = slice_str(token.local(buf))
+                        if in_job {
+                            if (try cur_text.to_str()) is .Ok(s) {
+                                let dec = xml.decode(s).trim()
+                                if local == "JobUri" { cur_uri = dec.clone() }
+                                if local == "JobState" { cur_state = dec.clone() }
+                            }
+                            if local == "JobInfo" {
+                                if !cur_uri.is_empty() && (cur_state == "Processing" || cur_state == "Pending") && !out.contains(cur_uri) {
+                                    out.push(cur_uri.clone())
+                                }
+                                in_job = false
+                            }
+                        }
+                        cur_text.clear()
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    out
+}
+
+/// Best-effort cleanup when a scan is canceled while `POST /eSCL/ScanJobs` was in flight:
+/// queries `GET /eSCL/ScannerStatus` for active (`Processing`/`Pending`) `JobUri` entries and sends `DELETE` to abort them.
+priv fn abort_active_escl_jobs(base: str) needs { http.Client, std.sys.Clock } {
+    let .Some(xml_status) = try_http_get_text(join_url(base, "eSCL/ScannerStatus"), 2_000u64) else { return }
+    let uris = extract_active_job_uris(xml_status)
+    for uri in uris {
+        if (try resolve_job_url(base, uri)) is .Ok(job_url) {
+            delete_escl_job(job_url)
+        }
+    }
+}
+
 /// Runs a full eSCL scan job (POST /eSCL/ScanJobs -> GET NextDocument -> DELETE job) and returns JPEG bytes.
+/// Canceling mid-scan immediately aborts the in-flight HTTP request, closes the TCP socket, and sends `DELETE <job_url>`.
 pub fn scan_page_jpeg(
     address: str,
     caps: ScannerCapabilities,
     settings: ScanSettings,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
-) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { ScanError } {
+) -> Vec<u8> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { ScanError } {
     if settings.preview && settings.dpi != 75u32 {
         fail ScanError { message: "Preview scans are only available at 75 DPI." }
     }
@@ -469,7 +600,7 @@ pub fn scan_page_jpeg(
     let job_url = ""
     let post_tries: u64 = 0u64
     while job_url.is_empty() {
-        if std.sync.Shared.with_mutex(cancel, { f => f }) { fail ScanError { message: "Operation canceled." } }
+        if is_scan_canceled(cancel) { fail ScanError { message: "Operation canceled." } }
         let req = try {
             http.ClientRequest.post(jobs_url)
                 .with_header("Content-Type", "text/xml; charset=utf-8")?
@@ -478,13 +609,18 @@ pub fn scan_page_jpeg(
         } catch {
             _ => fail ScanError { message: "Invalid HTTP header." }
         }
-        let resp = try { http.Client.execute(req)? } catch {
-            _ => fail ScanError { message: "Failed to start scan job on device." }
+        let .Some(exec_res) = execute_cancellable(req, cancel) else {
+            abort_active_escl_jobs(base)
+            fail ScanError { message: "Operation canceled." }
+        }
+        let resp = match exec_res {
+            .Ok(r) => r
+            .Err(_) => fail ScanError { message: "Failed to start scan job on device." }
         }
         if resp.status == 503u16 || resp.status == 409u16 {
             post_tries += 1u64
             if post_tries > 40u64 { ensure_http_ok(resp.status)? }
-            std.sys.Clock.sleep(std.time.millis(300i64))
+            if sleep_cancellable(300u64, cancel) { fail ScanError { message: "Operation canceled." } }
             continue
         }
         ensure_http_ok(resp.status)?
@@ -495,26 +631,31 @@ pub fn scan_page_jpeg(
     }
 
     defer {
-        let del = http.ClientRequest.delete(job_url)
-            .with_timeout(http.ClientTimeout { connect_ms: 4_000u64, headers_ms: 4_000u64, total_ms: 4_000u64, idle_ms: 4_000u64 })
-        let _ = try http.Client.execute(del)
+        delete_escl_job(job_url)
     }
 
     let next_url = if job_url.ends_with("/") { "${job_url}NextDocument" } else { "${job_url}/NextDocument" }
     let get_tries: u64 = 0u64
     loop {
-        if std.sync.Shared.with_mutex(cancel, { f => f }) { fail ScanError { message: "Operation canceled." } }
+        if is_scan_canceled(cancel) { fail ScanError { message: "Operation canceled." } }
         let req = http.ClientRequest.get(next_url)
             .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 300_000u64, total_ms: 360_000u64, idle_ms: 60_000u64 })
             .with_max_response_bytes(100u64 * 1024u64 * 1024u64)
-        let resp = try { http.Client.execute(req)? } catch {
-            _ => fail ScanError { message: "Failed to download scanned image from device." }
+        let .Some(exec_res) = execute_cancellable(req, cancel) else {
+            fail ScanError { message: "Operation canceled." }
         }
-        if std.sync.Shared.with_mutex(cancel, { f => f }) { fail ScanError { message: "Operation canceled." } }
+        let resp = match exec_res {
+            .Ok(r) => r
+            .Err(_) => {
+                if is_scan_canceled(cancel) { fail ScanError { message: "Operation canceled." } }
+                fail ScanError { message: "Failed to download scanned image from device." }
+            }
+        }
+        if is_scan_canceled(cancel) { fail ScanError { message: "Operation canceled." } }
         if resp.status == 503u16 {
             get_tries += 1u64
             if get_tries > 120u64 { ensure_http_ok(resp.status)? }
-            std.sys.Clock.sleep(std.time.millis(300i64))
+            if sleep_cancellable(300u64, cancel) { fail ScanError { message: "Operation canceled." } }
             continue
         }
         ensure_http_ok(resp.status)?

@@ -679,3 +679,147 @@ test "detect_orientation_windows accurately recovers all 4 orientations in paral
         assert !rb.rotated
     }
 }
+
+priv fn read_http_head_str(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..8u64 {
+        let n = try { std.sys.Net.recv(fd, mut buf)? } catch { _ => break }
+        if n == 0u64 { break }
+        let s = try { buf.to_str()? } catch { _ => "" }
+        if s.contains("\r\n\r\n") { return s }
+    }
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+test "scan_page_jpeg cancels stalled NextDocument immediately and sends eSCL DELETE over TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(local_http_config()) } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let streaming = std.sync.Atomic.new<bool>(false)
+        let got_delete = std.sync.Atomic.new<bool>(false)
+        let server_done = std.sync.Atomic.new<bool>(false)
+        let cancel = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move cancel)
+
+        let caps = ScannerCapabilities {
+            model: "Mock eSCL Scanner"
+            resolutions: [300u32]
+            color_modes: ["RGB24"]
+            max_width: 2480u32
+            max_height: 3508u32
+            version: "2.63"
+            uuid: .None
+        }
+        let addr = "http://127.0.0.1:${port}/"
+
+        let scan_err_msg = ""
+        let cancel_elapsed_ms: u64 = 999_999u64
+        let cancel_ts = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let server_task = fork {
+                // 1) POST /eSCL/ScanJobs -> 201 Created with Location
+                if (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                    let req1 = read_http_head_str(c1)
+                    if req1.starts_with("POST /eSCL/ScanJobs") {
+                        let r1 = "HTTP/1.1 201 Created\r\nLocation: http://127.0.0.1:${port}/eSCL/ScanJobs/job-42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        let _ = try std.sys.Net.send(c1, std.bytes.of_str(r1).view_of())
+                    }
+                    std.sys.Net.close_quiet(move c1)
+                }
+
+                // 2) GET /eSCL/ScanJobs/job-42/NextDocument -> send partial JPEG headers & stall mid-scan
+                let held_conn: Option<std.os.Fd> = match try std.sys.Net.accept(listener) {
+                    .Ok(c2) => {
+                        let req2 = read_http_head_str(c2)
+                        if req2.starts_with("GET /eSCL/ScanJobs/job-42/NextDocument") {
+                            let hdr = std.bytes.Bytes.new()
+                            hdr.push_str("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n")
+                            hdr.push_byte(0xFFu8)
+                            hdr.push_byte(0xD8u8)
+                            hdr.push_byte(0xFFu8)
+                            let _ = try std.sys.Net.send(c2, hdr.view_of())
+                            streaming.store(true, std.sync.Ordering.Release)
+                        }
+                        .Some(move c2)
+                    }
+                    .Err(_) => .None
+                }
+
+                // 3) Accept DELETE /eSCL/ScanJobs/job-42 while held_conn is still stalled
+                if (try std.sys.Net.accept(listener)) is .Ok(c3) {
+                    let req3 = read_http_head_str(c3)
+                    if req3.starts_with("DELETE /eSCL/ScanJobs/job-42") {
+                        got_delete.store(true, std.sync.Ordering.Release)
+                        let r3 = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        let _ = try std.sys.Net.send(c3, std.bytes.of_str(r3).view_of())
+                    }
+                    std.sys.Net.close_quiet(move c3)
+                }
+
+                if move held_conn is .Some(c2) {
+                    std.sys.Net.close_quiet(move c2)
+                }
+                server_done.store(true, std.sync.Ordering.Release)
+            }
+
+            let cancel_task = fork {
+                let c_sh = cancel.share()
+                defer std.sync.Shared.release_mutex(move c_sh)
+                while !streaming.load(std.sync.Ordering.Acquire) && !server_done.load(std.sync.Ordering.Acquire) {
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                }
+                std.sys.Clock.sleep(std.time.millis(50i64))
+                cancel_ts.store(monotonic_ms(), std.sync.Ordering.Release)
+                std.sync.Shared.with_mutex(c_sh, { mut f => f = true })
+            }
+
+            let res = try scan_page_jpeg(addr, caps, ScanSettings { dpi: 300u32, color_mode: "RGB24", a4: true, preview: false }, cancel)
+            let done_ms = monotonic_ms()
+            let c_ms = cancel_ts.load(std.sync.Ordering.Acquire)
+            cancel_elapsed_ms = if c_ms > 0u64 && done_ms >= c_ms { done_ms - c_ms } else { 0u64 }
+            match res {
+                .Ok(_) => scan_err_msg = "unexpected_ok"
+                .Err(e) => scan_err_msg = e.message
+            }
+            let _ = std.tasks.Task.join_ok(move cancel_task)
+            let _ = std.tasks.Task.join_ok(move server_task)
+        }
+
+        assert scan_err_msg == "Operation canceled."
+        assert got_delete.load(std.sync.Ordering.Acquire)
+        assert cancel_elapsed_ms < 2000u64
+    }
+}
+
+test "extract_active_job_uris selects only Processing and Pending eSCL jobs" {
+    let status_xml = """
+    <scan:ScannerStatus xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+      <pwg:State>Processing</pwg:State>
+      <scan:Jobs>
+        <scan:JobInfo>
+          <pwg:JobUri>/eSCL/ScanJobs/old-done</pwg:JobUri>
+          <pwg:JobState>Completed</pwg:JobState>
+        </scan:JobInfo>
+        <scan:JobInfo>
+          <pwg:JobUri>/eSCL/ScanJobs/live-1</pwg:JobUri>
+          <pwg:JobState>Processing</pwg:JobState>
+        </scan:JobInfo>
+        <scan:JobInfo>
+          <pwg:JobUri>/eSCL/ScanJobs/queued-2</pwg:JobUri>
+          <pwg:JobState>Pending</pwg:JobState>
+        </scan:JobInfo>
+        <scan:JobInfo>
+          <pwg:JobUri>/eSCL/ScanJobs/old-cancel</pwg:JobUri>
+          <pwg:JobState>Canceled</pwg:JobState>
+        </scan:JobInfo>
+      </scan:Jobs>
+    </scan:ScannerStatus>
+    """
+    let active = extract_active_job_uris(status_xml)
+    assert active.len() == 2u64
+    assert active[0u64] == "/eSCL/ScanJobs/live-1"
+    assert active[1u64] == "/eSCL/ScanJobs/queued-2"
+}
