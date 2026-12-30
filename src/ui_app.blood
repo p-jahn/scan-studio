@@ -20,7 +20,7 @@ pub enum UiMsg {
     StartScan
     CancelOp
     SelectPage(u64)
-    RotatePage
+    RotatePage(RotateDir)
     MovePageUp
     MovePageDown
     DeletePage
@@ -104,7 +104,9 @@ pub struct UiState {
     pub cal_status: str = ""
     pub status_msg: str = ""
     pub busy: bool = false
+    pub busy_kind: str = ""
     pub progress_pct: Option<u32> = .None
+    pub progress_ratio: Option<f32> = .None
     pub doc_dirty: bool = false
     pub ocr_enabled: bool = true
     pub active_pages: Vec<PageSummary> = []
@@ -266,7 +268,9 @@ pub fn sync_ui_from_session(mut u: UiState, shared: std.sync.Shared<std.sync.Mut
         }
         u.status_msg = s.message.clone()
         u.busy = s.busy
+        u.busy_kind = s.busy_kind.clone()
         u.progress_pct = s.progress_percent
+        u.progress_ratio = s.progress_ratio
         u.doc_dirty = s.doc.dirty
         u.ocr_enabled = s.doc.ocr_enabled
 
@@ -386,7 +390,7 @@ pub fn draw_app(_win: WinId, s: UiState, mut v: ui.View<UiMsg>) {
     let pal = ui_palette(s.dark)
     let accent = accent_color(s.accent_rgb)
     let accent_fg = accent_on_color(s.accent_rgb)
-    let root_st = v.style(ui.Style { bg: .Some(pal.bg), pad: ui.Insets.xy(20.0, 14.0) })
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } })
     let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(pal.text) })
     let heading_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.text) })
     let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.muted) })
@@ -412,35 +416,24 @@ pub fn draw_app(_win: WinId, s: UiState, mut v: ui.View<UiMsg>) {
                 ui.kit.button(mut v, "choose_dev", t(s.lang, "ChooseDevice"), ui.kit.ButtonStyle { kind: .Secondary, disabled: s.busy }, theme, .OpenPicker)
             }
 
-            // Tabs
-            let tab_labels: [str; 3] = [t(s.lang, "ScanTab"), t(s.lang, "Diagnostics"), t(s.lang, "AutomationTab")]
-            accent_tabs(mut v, "main_tabs", tab_labels, s.tab, pal, accent) { idx => .SelectTab(idx) }
+            // Tabs + subtle status message on the right
+            v.row("tabs_row", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                let tab_labels: [str; 3] = [t(s.lang, "ScanTab"), t(s.lang, "Diagnostics"), t(s.lang, "AutomationTab")]
+                accent_tabs(mut v, "main_tabs", tab_labels, s.tab, pal, accent) { idx => .SelectTab(idx) }
+                v.space()
+                if !s.status_msg.is_empty() {
+                    v.text("status_txt", s.status_msg, muted_st)
+                    v.describe_live_polite()
+                }
+            }
 
-            // Tab body
+            // Tab body (stretches to window bottom with same 20pt padding as left & right)
             if s.tab == 0u64 {
                 draw_scan_tab(s, mut v, theme, pal, accent, accent_fg, heading_st, muted_st, card_st)
             } else if s.tab == 1u64 {
                 draw_diagnostics_tab(s, mut v, theme, accent, accent_fg, heading_st, muted_st, card_st)
             } else {
                 draw_mcp_tab(s, mut v, theme, pal, accent, accent_fg, heading_st, muted_st, card_st)
-            }
-
-            // Footer status bar
-            ui.kit.divider_h(mut v, "foot_div", theme)
-            v.row("footer", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                let status_line = if s.busy && s.progress_pct is .Some(pct) {
-                    "${s.status_msg} · ${pct} %"
-                } else {
-                    s.status_msg
-                }
-                v.text("status_txt", status_line, muted_st)
-                v.describe_live_polite()
-                v.space()
-                if s.busy {
-                    let frac = (s.progress_pct ?? 50u32).to_f32() / 100.0
-                    accent_progress(mut v, "busy_bar", frac, 140.0, pal, accent)
-                    ui.kit.button(mut v, "cancel_btn", t(s.lang, "Cancel"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, .CancelOp)
-                }
             }
         }
 
@@ -497,9 +490,10 @@ priv fn draw_scan_tab(
     let has_selected = s.selected_page_id is .Some(_) && !s.showing_preview
     // Avoid v.width()/v.height() here so `reads_viewport` stays false and live resize stays active.
     let compact = s.win_w < 1020.0
-    let left_w: f32 = if compact { 205.0 } else { 235.0 }
+    let left_w: f32 = if compact { 215.0 } else { 245.0 }
     let right_w: f32 = if compact { 215.0 } else { 245.0 }
-    let slider_w = std.num.clamp<f32>((s.win_w - left_w - right_w - 160.0) / 3.0, 88.0, 210.0)
+    let left_inner_w = left_w - 30.0
+    let right_inner_w = right_w - 30.0
     let frame_st = v.style(ui.Style {
         bg: .Some(pal.surface)
         radius: 8.0
@@ -511,9 +505,9 @@ priv fn draw_scan_tab(
 
     v.col("scan_tab", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         v.row("scan_cols", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
-            // Left: Scan settings
+            // Left: Scan settings + Image corrections & rotation
             v.col("left_panel", ui.Box { w: .Fixed { pt: left_w }, h: .Fill, style: card_st }) { mut v =>
-                v.scroll("left_scroll", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                v.scroll("left_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
                     v.text("set_hdr", t(s.lang, "ScanSettings"), heading_st)
                     v.text("dpi_lbl", t(s.lang, "ResolutionDpi"), muted_st)
                     v.col("dpi_grid", ui.Box { gap: 4.0 }) { mut v =>
@@ -551,27 +545,48 @@ priv fn draw_scan_tab(
 
                     ui.kit.divider_h(mut v, "scan_div", theme)
                     ui.kit.button(mut v, "preview_btn", t(s.lang, "Preview"), ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !can_scan }, theme, .StartPreview)
-                    accent_button(mut v, "scan_btn", t(s.lang, "ScanPage"), accent, accent_fg, true, false, !can_scan, .StartScan)
-                    v.text("prev_hint", t(s.lang, "PreviewHintDefault"), muted_st)
-                    v.text("plat_hint", t(s.lang, "PlatenHint"), muted_st)
+                    if s.busy && s.busy_kind == "scan" {
+                        let ratio = s.progress_ratio ?? ((s.progress_pct ?? 1u32).to_f32() / 100.0)
+                        cancel_progress_button(mut v, "scan_cancel_btn", t(s.lang, "Cancel"), ratio, left_inner_w, pal, accent, s.dark, .CancelOp)
+                    } else {
+                        accent_button(mut v, "scan_btn", t(s.lang, "ScanPage"), accent, accent_fg, true, false, !can_scan, .StartScan)
+                    }
+
+                    ui.kit.divider_h(mut v, "corr_div", theme)
+                    v.row("corr_hdr", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                        v.text("corr_title", t(s.lang, "ImageCorrection"), heading_st)
+                        v.space()
+                        let neutral = s.cur_brightness == 0i32 && s.cur_contrast == 0i32 && s.cur_saturation == 0i32
+                        ui.kit.button(mut v, "reset_corr", t(s.lang, "Reset"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !(idle && has_selected && !neutral) }, theme, .ResetCorrections)
+                    }
+                    let corr_dis = !(idle && has_selected)
+                    v.row("rot_row", ui.Box { gap: 6.0 }) { mut v =>
+                        rotate_icon_button(mut v, "rot_ccw", t(s.lang, "RotateCcw"), .Ccw, corr_dis, pal, .RotatePage(.Ccw))
+                        rotate_icon_button(mut v, "rot_cw", t(s.lang, "RotateCw"), .Cw, corr_dis, pal, .RotatePage(.Cw))
+                    }
+                    v.col("bri_c", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("bri_l", "${t(s.lang, "Brightness")} · ${s.cur_brightness}", muted_st)
+                        accent_slider(mut v, "bri_s", t(s.lang, "Brightness"), s.cur_brightness.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: left_inner_w, disabled: corr_dis }, pal, accent, s.dark) { val => .SetBrightness(val) }
+                    }
+                    v.col("con_c", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("con_l", "${t(s.lang, "Contrast")} · ${s.cur_contrast}", muted_st)
+                        accent_slider(mut v, "con_s", t(s.lang, "Contrast"), s.cur_contrast.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: left_inner_w, disabled: corr_dis }, pal, accent, s.dark) { val => .SetContrast(val) }
+                    }
+                    v.col("sat_c", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("sat_l", "${t(s.lang, "Saturation")} · ${s.cur_saturation}", muted_st)
+                        accent_slider(mut v, "sat_s", t(s.lang, "Saturation"), s.cur_saturation.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: left_inner_w, disabled: corr_dis || !s.cur_is_color }, pal, accent, s.dark) { val => .SetSaturation(val) }
+                    }
                 }
             }
 
-            // Center: Preview + Image Corrections
-            v.col("center_panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-                v.row("prev_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text("prev_title", s.cur_title, heading_st)
-                    v.space()
-                    ui.kit.button(mut v, "rot_btn", t(s.lang, "Rotate"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !(idle && has_selected) }, theme, .RotatePage)
-                }
-
-                // Preview frame (clipped so image never overflows its container)
-                v.col("prev_frame", ui.Box { h: .Fill, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+            // Center: Preview (top & bottom aligned with left and right panels)
+            v.col("center_panel", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: frame_st }) { mut v =>
+                v.col("prev_frame", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     if s.preview_img is .Some(img_id) && s.preview_w > 0u32 && s.preview_h > 0u32 {
                         // WORKAROUND(anomalyco/blood#2591): Initial estimate; `aspect_fit_images_in_decl`
                         // in `src/live_window.blood` refits this node to `prev_frame` live at 60 fps.
                         let max_w = std.num.max<f32>(120.0, s.win_w - left_w - right_w - 116.0)
-                        let max_h = std.num.max<f32>(120.0, s.win_h - 460.0)
+                        let max_h = std.num.max<f32>(120.0, s.win_h - 190.0)
                         let sx = max_w / s.preview_w.to_f32()
                         let sy = max_h / s.preview_h.to_f32()
                         let sc = if sx < sy { sx } else { sy }
@@ -590,38 +605,14 @@ priv fn draw_scan_tab(
                         v.text("empty_txt", t(s.lang, "EmptyDocument"), muted_st)
                     }
                 }
-
                 if !s.cur_info.is_empty() {
-                    v.text("img_info", s.cur_info, muted_st)
-                }
-
-                // Image corrections
-                v.col("corr_card", ui.Box { gap: 8.0, style: card_st }) { mut v =>
-                    v.row("corr_hdr", ui.Box { align: .Center }) { mut v =>
-                        v.text("corr_title", t(s.lang, "ImageCorrection"), heading_st)
-                        v.space()
-                        let neutral = s.cur_brightness == 0i32 && s.cur_contrast == 0i32 && s.cur_saturation == 0i32
-                        ui.kit.button(mut v, "reset_corr", t(s.lang, "Reset"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !(idle && has_selected && !neutral) }, theme, .ResetCorrections)
-                    }
-                    v.row("sliders", ui.Box { gap: 12.0 }) { mut v =>
-                        let dis = !(idle && has_selected)
-                        v.col("bri_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                            v.text("bri_l", "${t(s.lang, "Brightness")} · ${s.cur_brightness}", muted_st)
-                            accent_slider(mut v, "bri_s", t(s.lang, "Brightness"), s.cur_brightness.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: slider_w, disabled: dis }, pal, accent, s.dark) { val => .SetBrightness(val) }
-                        }
-                        v.col("con_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                            v.text("con_l", "${t(s.lang, "Contrast")} · ${s.cur_contrast}", muted_st)
-                            accent_slider(mut v, "con_s", t(s.lang, "Contrast"), s.cur_contrast.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: slider_w, disabled: dis }, pal, accent, s.dark) { val => .SetContrast(val) }
-                        }
-                        v.col("sat_c", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                            v.text("sat_l", "${t(s.lang, "Saturation")} · ${s.cur_saturation}", muted_st)
-                            accent_slider(mut v, "sat_s", t(s.lang, "Saturation"), s.cur_saturation.to_f32(), ui.kit.SliderSpec { min: -100.0, max: 100.0, step: 1.0, width: slider_w, disabled: dis || !s.cur_is_color }, pal, accent, s.dark) { val => .SetSaturation(val) }
-                        }
+                    v.row("img_info_row", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                        v.text("img_info", s.cur_info, muted_st)
                     }
                 }
             }
 
-            // Right: OCR & Page List
+            // Right: OCR, Page List, and PDF Save
             v.col("right_panel", ui.Box { w: .Fixed { pt: right_w }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
                 accent_switch(mut v, "ocr_sw", t(s.lang, "OcrEnabled"), s.ocr_enabled, pal, accent, .ToggleOcr)
                 if s.ocr_enabled {
@@ -700,16 +691,13 @@ priv fn draw_scan_tab(
                 }
 
                 ui.kit.button(mut v, "new_doc", t(s.lang, "NewDocument"), ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !(idle && (!s.active_pages.is_empty() || !s.removed_pages.is_empty())) }, theme, .NewDoc)
+                if s.busy && s.busy_kind == "export" {
+                    let ratio = s.progress_ratio ?? ((s.progress_pct ?? 1u32).to_f32() / 100.0)
+                    cancel_progress_button(mut v, "export_cancel_btn", t(s.lang, "Cancel"), ratio, right_inner_w, pal, accent, s.dark, .CancelOp)
+                } else {
+                    accent_button(mut v, "save_pdf", t(s.lang, "SavePdf"), accent, accent_fg, true, false, !(idle && !s.active_pages.is_empty()), .SavePdf)
+                }
             }
-        }
-
-        // Bottom PDF Save Bar
-        v.row("save_bar", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.col("save_info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                v.text("pdf_sum", t(s.lang, "PdfSummary"), heading_st)
-                v.text("pdf_hint", t(s.lang, if s.ocr_enabled { "PdfOcrHint" } else { "PdfOrderHint" }), muted_st)
-            }
-            accent_button(mut v, "save_pdf", t(s.lang, "SavePdf"), accent, accent_fg, false, false, !(idle && !s.active_pages.is_empty()), .SavePdf)
         }
     }
 }

@@ -22,6 +22,7 @@ pub struct PageOcr {
     pub backend: OcrBackend = .Windows
     pub language: str
     pub adjustments: ImageAdjustments
+    pub rotation: u32 = 0u32
     pub words: Vec<RecognizedWord>
 }
 
@@ -66,6 +67,7 @@ pub fn recognize_rgba_windows(
     orig_h: u32,
     language: str,
     adj: ImageAdjustments,
+    rotation: u32 = 0u32,
 ) -> PageOcr needs { WinPlatform } fails { OcrError } {
     if src.w == 0u32 || src.h == 0u32 {
         fail OcrError { message: "Empty image for OCR." }
@@ -103,7 +105,7 @@ pub fn recognize_rgba_windows(
         []
     }
 
-    PageOcr { backend: .Windows, language: language.clone(), adjustments: adj, words: words }
+    PageOcr { backend: .Windows, language: language.clone(), adjustments: adj, rotation: rotation, words: words }
 }
 
 // ── Pure Blood PaddleOCR (PP-OCRv5) Pre/Post-Processing Pipeline ────────────
@@ -382,6 +384,7 @@ pub fn recognize_rgba_paddle(
     orig_w: u32,
     orig_h: u32,
     adj: ImageAdjustments,
+    rotation: u32 = 0u32,
 ) -> PageOcr needs { WinPlatform, std.sys.Fs } fails { OcrError } {
     if src.w == 0u32 || src.h == 0u32 {
         fail OcrError { message: "Empty image for OCR." }
@@ -620,5 +623,5 @@ pub fn recognize_rgba_paddle(
         }
     }
 
-    PageOcr { backend: .Paddle, language: "latin", adjustments: adj, words: words }
+    PageOcr { backend: .Paddle, language: "latin", adjustments: adj, rotation: rotation, words: words }
 }

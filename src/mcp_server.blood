@@ -359,22 +359,18 @@ priv fn fmt_f4(v: f64) -> str {
     }
 }
 
-priv fn normalized_rotated_bounds(b: WordBounds, pw: u32, ph: u32, rot: u32) -> (f64, f64, f64, f64) {
+priv fn normalized_bounds(b: WordBounds, pw: u32, ph: u32, rot: u32) -> (f64, f64, f64, f64) {
     if pw == 0u32 || ph == 0u32 { return (0.0, 0.0, 0.0, 0.0) }
-    let fw = pw.to_f64()
-    let fh = ph.to_f64()
-    let x0 = clamp01(b.x / fw)
-    let y0 = clamp01(b.y / fh)
-    let x1 = clamp01((b.x + b.width) / fw)
-    let y1 = clamp01((b.y + b.height) / fh)
+    let (rw, rh) = rotated_dims(pw, ph, rot)
+    let dw = rw.to_f64()
+    let dh = rh.to_f64()
+    let x0 = clamp01(b.x / dw)
+    let y0 = clamp01(b.y / dh)
+    let x1 = clamp01((b.x + b.width) / dw)
+    let y1 = clamp01((b.y + b.height) / dh)
     let w = if x1 > x0 { x1 - x0 } else { 0.0 }
     let h = if y1 > y0 { y1 - y0 } else { 0.0 }
-    match rot {
-        90u32 => (clamp01(1.0 - y1), x0, h, w)
-        180u32 => (clamp01(1.0 - x1), clamp01(1.0 - y1), w, h)
-        270u32 => (y0, clamp01(1.0 - x1), h, w)
-        _ => (x0, y0, w, h)
-    }
+    (x0, y0, w, h)
 }
 
 priv fn to_ascii_lower_str(s: str) -> str {
@@ -619,7 +615,11 @@ priv fn dispatch_mcp_tool(
                     if r != 0u64 && r != 90u64 && r != 180u64 && r != 270u64 {
                         return (tool_error("invalid_adjustment: rotation must be 0, 90, 180, or 270."), false)
                     }
-                    s.doc.pages[idx].rotation = r.to_u32()
+                    let nr = r.to_u32()
+                    if nr != s.doc.pages[idx].rotation {
+                        s.doc.pages[idx].rotation = nr
+                        s.doc.pages[idx].ocr = .None
+                    }
                 }
                 let next_adj = ImageAdjustments { brightness: nb, contrast: nc, saturation: ns }
                 if next_adj != cur {
@@ -782,7 +782,7 @@ priv fn dispatch_mcp_tool(
                         let words_json: Vec<str> = []
                         for w in o.words {
                             words_txt.push(w.text.clone())
-                            let (nx, ny, nw, nh) = normalized_rotated_bounds(w.bounds, p.pixel_width, p.pixel_height, p.rotation)
+                            let (nx, ny, nw, nh) = normalized_bounds(w.bounds, p.pixel_width, p.pixel_height, p.rotation)
                             words_json.push("{\"text\":${json_escape(w.text)},\"bounds\":{\"x\":${fmt_f4(nx)},\"y\":${fmt_f4(ny)},\"width\":${fmt_f4(nw)},\"height\":${fmt_f4(nh)}}}")
                         }
                         let full_txt = std.text.join(words_txt, " ")
@@ -1120,8 +1120,17 @@ priv layer McpStreamApp(
 
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
         if http.unmatched_response(req) is .Some(ans) {
-            let msg = std.bytes.of_str("Not Found")
-            http.write_bytes_response(mut tx, ans.status, "text/plain", msg.view_of(), date, close)
+            if ans.status == 405u16 {
+                let body_s = "Method Not Allowed"
+                let r = http.begin_response(mut tx, 405u16, date)
+                http.push_header_lines(mut tx, r, "Content-Type: text/plain\r\nAllow: POST\r\nContent-Length: ${body_s.len()}\r\n")
+                if close { http.push_header_lines(mut tx, r, "Connection: close\r\n") }
+                http.finish_headers(mut tx, move r)
+                tx.push_str(body_s)
+            } else {
+                let msg = std.bytes.of_str("Not Found")
+                http.write_bytes_response(mut tx, ans.status, "text/plain", msg.view_of(), date, close)
+            }
             return http.StreamAction.Respond
         }
         if check_mcp_http_auth(req, port, bearer_token) is .Some(err_resp) {
@@ -1165,7 +1174,10 @@ priv layer McpStreamApp(
                 http.write_bytes_response(mut tx, 200u16, "application/json", jb.view_of(), date, close)
             }
             .None => {
-                http.write_bytes_response(mut tx, 204u16, "text/plain", [], date, close)
+                let r = http.begin_response(mut tx, 202u16, date)
+                http.push_header_lines(mut tx, r, "Content-Length: 0\r\n")
+                if close { http.push_header_lines(mut tx, r, "Connection: close\r\n") }
+                http.finish_headers(mut tx, move r)
             }
         }
         http.StreamAction.Respond

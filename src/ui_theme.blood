@@ -41,7 +41,8 @@ pub fn accent_button<Msg: std.Clone>(
         color: .Some(fg)
     })
     let w_sz: ui.Sizing = if fill { .Fill } else { .Hug }
-    v.row(key, ui.Box { w: w_sz, align: .Center, justify: .Center, style: st }) { mut v =>
+    let h_sz: ui.Sizing = if size_sm { .Hug } else { .Fixed { pt: 34.0 } }
+    v.row(key, ui.Box { w: w_sz, h: h_sz, align: .Center, justify: .Center, style: st }) { mut v =>
         if !disabled { v.on_click(move msg) }
         v.text("lbl", label, txt_st)
     }
@@ -146,28 +147,115 @@ pub fn accent_switch<Msg: std.Clone>(
     }
 }
 
-pub fn accent_progress<Msg>(
+@derive(Copy, Eq)
+pub enum RotateDir { Ccw, Cw }
+
+pub fn cancel_progress_button<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     key: str,
-    value: f32,
+    label: str,
+    ratio: f32,
     width: f32,
     pal: ui.Theme,
     accent: ui.Color,
+    dark: bool,
+    move msg: Msg,
 ) {
-    let clamped = std.num.clamp<f32>(value, 0.0, 1.0)
-    let fill_w = width * clamped
-    let track_st = v.style(ui.Style {
-        corners: .Capsule
-        bg: .Some(pal.border)
+    let clamped = std.num.clamp<f32>(ratio, 0.01, 1.0)
+    let pct = std.num.clamp<u32>((clamped * 100.0 + 0.5).to_u64().to_u32(), 1u32, 100u32)
+    let inner_w = std.num.max<f32>(0.0, width - 3.0)
+    let fill_w = inner_w * clamped
+    let fill_alpha: f32 = if dark { 0.36 } else { 0.24 }
+    let hover_alpha: f32 = if dark { 0.12 } else { 0.08 }
+    let fill_color = ui.Color.over_srgb(pal.bg, accent, fill_alpha)
+    let outer_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        hover_bg: .Some(ui.Color.over_srgb(pal.bg, accent, hover_alpha))
+        pressed_bg: .Some(ui.Color.over_srgb(pal.bg, accent, hover_alpha + 0.08))
+        border_w: 1.5
+        border: .Some(accent)
+        radius: 6.0
         clip_children: true
     })
     let fill_st = v.style(ui.Style {
-        corners: .Capsule
+        bg: .Some(fill_color)
+    })
+    let sep_st = v.style(ui.Style {
         bg: .Some(accent)
     })
-    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(pal.text)
+    })
+    let pct_box_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let pct_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(pal.text)
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 34.0 }, style: outer_st }) { mut v =>
+        v.describe_label("${label} ${pct}%")
         v.describe_range(clamped, 0.0, 1.0, false, false)
-        v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+        v.on_click(move msg)
+        v.row("prog_bg", ui.Box { w: .Fill, h: .Fill, justify: .Start }) { mut v =>
+            v.rect("prog_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+        }
+        v.row("prog_row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.row("lbl_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("lbl", label, lbl_st)
+            }
+            v.rect("prog_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+            v.row("pct_box", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fill, align: .Center, justify: .End, style: pct_box_st }) { mut v =>
+                v.text("pct", "${pct}%", pct_st)
+            }
+        }
+    }
+}
+
+pub fn rotate_icon_button<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    aria_label: str,
+    dir: RotateDir,
+    disabled: bool,
+    pal: ui.Theme,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        hover_bg: .Some(pal.border)
+        pressed_bg: .Some(pal.border)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        opacity: if disabled { 0.45 } else { 1.0 }
+    })
+    let ink = pal.text
+    v.row(key, ui.Box { w: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.describe_label(aria_label)
+        if !disabled { v.on_click(move msg) }
+        v.canvas_static("ico", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+            let stroke = ui.canvas.StrokeStyle { width: 1.75, ink: ink, caps: 1u32 }
+            let center = ui.canvas.Pt { x: 9.0, y: 9.5 }
+            match dir {
+                .Cw => {
+                    c.arc(center, 5.6, 0.0, 5.50, stroke)
+                    let tip = ui.canvas.Pt { x: 14.8, y: 6.6 }
+                    c.line(ui.canvas.Pt { x: 13.0, y: 5.5 }, tip, stroke)
+                    c.line(ui.canvas.Pt { x: 14.8, y: 2.8 }, tip, stroke)
+                    c.line(tip, ui.canvas.Pt { x: 11.0, y: 6.6 }, stroke)
+                }
+                .Ccw => {
+                    c.arc(center, 5.6, 3.92, 9.42, stroke)
+                    let tip = ui.canvas.Pt { x: 3.2, y: 6.6 }
+                    c.line(ui.canvas.Pt { x: 5.0, y: 5.5 }, tip, stroke)
+                    c.line(ui.canvas.Pt { x: 3.2, y: 2.8 }, tip, stroke)
+                    c.line(tip, ui.canvas.Pt { x: 7.0, y: 6.6 }, stroke)
+                }
+            }
+        }
     }
 }
 

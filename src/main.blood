@@ -97,9 +97,11 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     let shot1 = std.path.join(out_dir, "01-scan-paddle-ocr.png")
     let shot2 = std.path.join(out_dir, "02-color-adjusted.png")
     let shot3 = std.path.join(out_dir, "03-mcp-tab.png")
+    let shot4 = std.path.join(out_dir, "04-scanning-progress.png")
     let ok1 = false
     let ok2 = false
     let ok3 = false
+    let ok4 = false
     let clip_ok = false
     let stage: u64 = 0u64
     let img_key = ui.key("window_stack").child("root").child("scan_tab").child("scan_cols").child("center_panel").child("prev_frame").child("scan_img")
@@ -181,8 +183,28 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
             let _ = r.with_window(.Main, { mut win =>
                 ok3 = win.screenshot(shot3)
             })
-            r.request_quit()
+            ui_state.tab = 0u64
+            ui_state.busy = true
+            ui_state.busy_kind = "scan"
+            ui_state.progress_pct = .Some(62u32)
+            ui_state.progress_ratio = .Some(0.62)
+            ui_state.status_msg = if ui_state.lang is .De { "Seite wird mit 300 DPI gescannt ..." } else { "Scanning page at 300 DPI ..." }
+            r.invalidate(.Main)
             stage = 5u64
+        } else if stage == 5u64 {
+            let _ = r.with_window(.Main, { mut win =>
+                ok4 = win.screenshot(shot4)
+            })
+            ui_state.progress_pct = .Some(100u32)
+            ui_state.progress_ratio = .Some(1.0)
+            r.invalidate(.Main)
+            stage = 6u64
+        } else if stage == 6u64 {
+            let _ = r.with_window(.Main, { mut win =>
+                let _ = win.screenshot(std.path.join(out_dir, "05-scanning-100pct.png"))
+            })
+            r.request_quit()
+            stage = 7u64
         }
     }
 
@@ -191,7 +213,8 @@ priv fn run_cli_proof_screenshots(out_dir: str) -> u8 needs { std.sys.Host, WinP
     let _ = try std.sys.Stdio.write_out("  1) ${shot1} ok=${ok1}\n")
     let _ = try std.sys.Stdio.write_out("  2) ${shot2} ok=${ok2}\n")
     let _ = try std.sys.Stdio.write_out("  3) ${shot3} ok=${ok3}\n")
-    if ok1 && ok2 && ok3 { 0u8 } else { 1u8 }
+    let _ = try std.sys.Stdio.write_out("  4) ${shot4} ok=${ok4}\n")
+    if ok1 && ok2 && ok3 && ok4 { 0u8 } else { 1u8 }
 }
 
 priv fn run_cli_paddle_test(jpg_path: str) -> u8 needs { std.sys.Host, WinPlatform, http.Client } {
@@ -707,12 +730,18 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                 scene.invalidate()
             }
             if cur_busy {
-                let (next_pct, next_msg): (Option<u32>, str) = std.sync.Shared.with_mutex(shared, { mut ss =>
+                let (next_pct, next_ratio, next_msg): (Option<u32>, Option<f32>, str) = std.sync.Shared.with_mutex(shared, { mut ss =>
                     session_tick_progress(mut ss, now_ms)
-                    (ss.progress_percent, ss.message.clone())
+                    (ss.progress_percent, ss.progress_ratio, ss.message.clone())
                 })
-                if next_pct != ui_state.progress_pct || next_msg != ui_state.status_msg {
+                let ratio_changed = match (ui_state.progress_ratio, next_ratio) {
+                    (.Some(a), .Some(b)) => (b - a).abs() > 0.0005
+                    (.None, .None) => false
+                    _ => true
+                }
+                if ratio_changed || next_pct != ui_state.progress_pct || next_msg != ui_state.status_msg {
                     ui_state.progress_pct = next_pct
+                    ui_state.progress_ratio = next_ratio
                     ui_state.status_msg = next_msg
                     scene.invalidate()
                 }
@@ -770,13 +799,13 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                 }
             }
 
-            // Auto-run local OCR on newly scanned/selected pages when enabled and ready (debounced 450 ms after slider edits).
+            // Auto-run local OCR on newly scanned/selected pages when enabled and ready (debounced 450 ms after slider/rotation edits).
             let backend_ready = (ui_state.cur_ocr_backend is .Windows) || ui_state.paddle_installed
             let adj_settled = now_ms >= ui_state.last_adj_change_ms + 450u64
             if !ui_state.busy && ui_state.ocr_enabled && ui_state.cur_ocr_missing && backend_ready && adj_settled {
                 if ui_state.selected_page_id is .Some(sid) {
                     let b_tag = if ui_state.cur_ocr_backend is .Paddle { "paddle" } else { ui_state.cur_ocr_lang }
-                    let req_key = "${sid}:${b_tag}:${ui_state.cur_brightness}:${ui_state.cur_contrast}:${ui_state.cur_saturation}"
+                    let req_key = "${sid}:${b_tag}:${ui_state.cur_rotation}:${ui_state.cur_brightness}:${ui_state.cur_contrast}:${ui_state.cur_saturation}"
                     if req_key != ui_state.auto_ocr_sent_key {
                         ui_state.auto_ocr_sent_key = req_key
                         let _ = cmd_sink.try_send(.OcrPage { page_id: sid.clone() })
@@ -938,15 +967,18 @@ priv fn handle_ui_msg(
                 s.selected_page_id = .Some(s.active_pages[i].id.clone())
             }
         }
-        .RotatePage => {
+        .RotatePage(dir) => {
             if s.selected_page_id is .Some(sid) && !s.showing_preview {
+                let delta: u32 = match dir { .Cw => 90u32, .Ccw => 270u32 }
                 std.sync.Shared.with_mutex(shared, { mut ss =>
                     if !ss.busy && doc_find_index(ss.doc, sid, false) is .Some(idx) {
-                        ss.doc.pages[idx].rotation = (ss.doc.pages[idx].rotation + 90u32) % 360u32
+                        ss.doc.pages[idx].rotation = (ss.doc.pages[idx].rotation + delta) % 360u32
+                        ss.doc.pages[idx].ocr = .None
                         doc_touch(mut ss.doc)
                         session_bump_epoch(mut ss)
                     }
                 })
+                s.last_adj_change_ms = monotonic_ms()
             }
         }
         .MovePageUp => {
@@ -1171,23 +1203,18 @@ priv fn update_ocr_hover(
         s.hovered_ocr_word = ""
         return prev_word != ""
     }
-    let pw = s.cur_pixel_w.to_f64()
-    let ph = s.cur_pixel_h.to_f64()
-    if pw <= 0.0 || ph <= 0.0 {
+    let (rw_u, rh_u) = rotated_dims(s.cur_pixel_w, s.cur_pixel_h, s.cur_rotation)
+    let rot_w = rw_u.to_f64()
+    let rot_h = rh_u.to_f64()
+    if rot_w <= 0.0 || rot_h <= 0.0 {
         s.hovered_ocr_idx = .None
         s.hovered_ocr_word = ""
         return prev_word != ""
     }
     let nx = (lx / rw).to_f64()
     let ny = (ly / rh).to_f64()
-    let (ux, uy) = match s.cur_rotation {
-        90u32 => (ny, 1.0 - nx)
-        180u32 => (1.0 - nx, 1.0 - ny)
-        270u32 => (1.0 - ny, nx)
-        _ => (nx, ny)
-    }
-    let px = ux * pw
-    let py = uy * ph
+    let px = nx * rot_w
+    let py = ny * rot_h
     let pad = 6.0
     let hit_idx: Option<u64> = .None
     let hit_word = ""
@@ -1197,20 +1224,10 @@ priv fn update_ocr_hover(
         let w = s.cur_ocr_words[i]
         if px >= w.bounds.x - pad && px <= w.bounds.x + w.bounds.width + pad &&
            py >= w.bounds.y - pad && py <= w.bounds.y + w.bounds.height + pad {
-            let u0 = w.bounds.x / pw
-            let v0 = w.bounds.y / ph
-            let u1 = (w.bounds.x + w.bounds.width) / pw
-            let v1 = (w.bounds.y + w.bounds.height) / ph
-            let (dx0, dy0, dx1, _dy1) = match s.cur_rotation {
-                90u32 => (1.0 - v1, u0, 1.0 - v0, u1)
-                180u32 => (1.0 - u1, 1.0 - v1, 1.0 - u0, 1.0 - v0)
-                270u32 => (v0, 1.0 - u1, v1, 1.0 - u0)
-                _ => (u0, v0, u1, v1)
-            }
             hit_idx = .Some(i)
             hit_word = w.text.clone()
-            anchor_nx = (dx0 + dx1) * 0.5
-            anchor_ny = dy0
+            anchor_nx = (w.bounds.x + w.bounds.width * 0.5) / rot_w
+            anchor_ny = w.bounds.y / rot_h
             break
         }
     }

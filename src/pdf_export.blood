@@ -179,6 +179,21 @@ pub struct PdfMetadata {
     pub creation_date: str
 }
 
+/// Snaps near-A4 scanner dimensions (within 2 pt / ~0.7 mm of 210 × 297 mm) to exact ISO A4
+/// in PDF points (`595.28 × 841.89 pt`) so mixed-DPI A4 scans share identical `/MediaBox` sizes.
+priv fn snap_iso_a4_pt(w_pt: f64, h_pt: f64) -> (f64, f64) {
+    let a4_w = 595.28
+    let a4_h = 841.89
+    let tol = 2.0
+    if (w_pt - a4_w).abs() <= tol && (h_pt - a4_h).abs() <= tol {
+        return (a4_w, a4_h)
+    }
+    if (w_pt - a4_h).abs() <= tol && (h_pt - a4_w).abs() <= tol {
+        return (a4_h, a4_w)
+    }
+    (w_pt, h_pt)
+}
+
 /// Builds a complete PDF 1.4 document in memory with JPEG pages and optional invisible OCR text layer.
 /// Returns `(pdf_bytes, embedded_word_count)`.
 pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bool) -> (Vec<u8>, u64) fails { PdfExportError } {
@@ -253,8 +268,10 @@ pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bo
         let content_obj = p_obj + 2u64
 
         let dpi_f = if p.dpi == 0u32 { 300.0 } else { p.dpi.to_f64() }
-        let w_pt = p.pixel_width.to_f64() * 72.0 / dpi_f
-        let h_pt = p.pixel_height.to_f64() * 72.0 / dpi_f
+        let (w_pt, h_pt) = snap_iso_a4_pt(
+            p.pixel_width.to_f64() * 72.0 / dpi_f,
+            p.pixel_height.to_f64() * 72.0 / dpi_f,
+        )
         let sideways = p.rotation == 90u32 || p.rotation == 270u32
         let media_w = if sideways { h_pt } else { w_pt }
         let media_h = if sideways { w_pt } else { h_pt }
@@ -283,23 +300,20 @@ pub fn build_pdf_bytes(meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bo
         }
         cs_buf.push_str("${fmt_f2(w_pt)} 0 0 ${fmt_f2(h_pt)} 0 0 cm\n/Im0 Do\n")
 
-        if include_ocr && !p.words.is_empty() {
-            let scale = 72.0 / dpi_f
+        if include_ocr && !p.words.is_empty() && p.pixel_width > 0u32 && p.pixel_height > 0u32 {
+            // OCR word bounds are already in upright rotated display space [0..media_w, 0..media_h].
+            let (rot_w, rot_h) = rotated_dims(p.pixel_width, p.pixel_height, p.rotation)
+            let scale_x = media_w / rot_w.to_f64()
+            let scale_y = media_h / rot_h.to_f64()
             cs_buf.push_str("Q\nq\n")
-            match p.rotation {
-                90u32 => cs_buf.push_str("0 -1 1 0 0 ${fmt_f2(w_pt)} cm\n")
-                180u32 => cs_buf.push_str("-1 0 0 -1 ${fmt_f2(w_pt)} ${fmt_f2(h_pt)} cm\n")
-                270u32 => cs_buf.push_str("0 1 -1 0 ${fmt_f2(h_pt)} 0 cm\n")
-                _ => {}
-            }
             for word in p.words {
                 let txt = word.text.trim()
                 if txt.is_empty() || word.bounds.width <= 0.0 || word.bounds.height <= 0.0 { continue }
-                let x_pt = word.bounds.x * scale
-                let bh_pt = word.bounds.height * scale
-                let bw_pt = word.bounds.width * scale
+                let x_pt = word.bounds.x * scale_x
+                let bh_pt = word.bounds.height * scale_y
+                let bw_pt = word.bounds.width * scale_x
                 // PDF Tm positions the baseline (~18% above the bottom of the bounding box for Helvetica).
-                let y_pt = h_pt - (word.bounds.y + word.bounds.height * 0.82) * scale
+                let y_pt = media_h - (word.bounds.y + word.bounds.height * 0.82) * scale_y
                 let font_sz = if bh_pt < 4.0 { 4.0 } else { bh_pt * 1.05 }
                 let est_w = helvetica_width_em(txt) * font_sz
                 let tz = if est_w > 0.1 { (bw_pt / est_w) * 100.0 } else { 100.0 }

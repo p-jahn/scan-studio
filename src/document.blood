@@ -64,10 +64,12 @@ pub fn page_display_rgba_from_parts(
     show_ocr: bool,
 ) -> image.Image {
     let adj = apply_adjustments_rgba(preview, adjustments)
+    let rotated = rotate_rgba_owned(move adj, rotation)
     if show_ocr && words.len > 0u64 {
-        draw_ocr_boxes_rgba(mut adj, pixel_width, pixel_height, words)
+        let (rot_w, rot_h) = rotated_dims(pixel_width, pixel_height, rotation)
+        draw_ocr_boxes_rgba(mut rotated, rot_w, rot_h, words)
     }
-    rotate_rgba_owned(move adj, rotation)
+    rotated
 }
 
 pub fn page_display_rgba(p: ScanPage, show_ocr: bool) -> image.Image {

@@ -457,3 +457,151 @@ test "apply_adjustments_rgba fast paths and rotate_rgba_owned all angles" {
     let r270 = rotate_rgba_owned(move i270, 270u32)
     assert r270.w == 1u32 && r270.h == 2u32 && r270.pixels[0u64] == 40u8 && r270.pixels[4u64] == 10u8
 }
+
+priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let n = nb.len()
+    if n == 0u64 { return true }
+    if hay.len < n { return false }
+    let lim = hay.len - n + 1u64
+    for i in 0..lim {
+        let ok = true
+        for j in 0..n {
+            if hay[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "session_run_ocr_page rotates image by page.rotation before OCR and caches by rotation" {
+    provide { std.sys.Host, WinPlatform } {
+        let p1 = "fixtures/local/deskjet-2700/page-01-200dpi-gray.jpg"
+        if !(std.sys.Fs.exists(p1) ?? false) { return }
+        let jpg1 = std.sys.Fs.read(p1)?
+        let (img_upright, _, _) = decode_jpeg_with_fallback(jpg1.view_of(), 1200u32)?
+        // Simulate a sideways scan (rotated 90° CW on the flatbed) that needs 270° CW (90° CCW) rotation to read upright.
+        let sideways = rotate_rgba(img_upright, 90u32)
+        let sideways_jpg = image.jpeg_encode_420(sideways, 90u32)?
+
+        let profile = default_profile_dir()
+        let sess = SessionState {
+            profile_dir: profile.clone()
+            export_dir: "."
+            lang: .De
+            doc: doc_new("doc-rot-ocr")
+        }
+        let page = page_from_jpeg("page-1", move sideways_jpg, 200u32, "Grayscale8", "de-DE")?
+        page.ocr_backend = if paddle_is_installed(profile) { .Paddle } else { .Windows }
+        page.rotation = 270u32
+        doc_add_page(mut sess.doc, move page)
+
+        let shared = std.sync.Shared.new_mutex<SessionState>(move sess)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let n_upright = session_run_ocr_page(shared, "page-1")?
+        assert n_upright > 50u64
+
+        let (stored_rot, has_zoo): (u32, bool) = std.sync.Shared.with_mutex(shared, { s =>
+            if s.doc.pages[0u64].ocr is .Some(o) {
+                let found = false
+                for w in o.words {
+                    if w.text.contains("ZOO") || w.text.contains("DRESDEN") || w.text.contains("MITEINANDER") {
+                        found = true
+                        break
+                    }
+                }
+                return (o.rotation, found)
+            }
+            (0u32, false)
+        })
+        assert stored_rot == 270u32
+        assert has_zoo
+    }
+}
+
+test "pdf export places OCR text in upright landscape coordinates for rotated pages" {
+    let px: Vec<u8> = []
+    for _ in 0..(8u64 * 16u64) {
+        px.push(240u8)
+        px.push(240u8)
+        px.push(240u8)
+        px.push(255u8)
+    }
+    let img = image.Image { w: 8u32, h: 16u32, pixels: px }
+    let jpeg = image.jpeg_encode_420(img, 85u32)?
+    // For 270° rotation on 8x16 image, upright display space is 16 wide x 8 tall.
+    let words: Vec<RecognizedWord> = [
+        RecognizedWord { text: "UPRIGHT", bounds: WordBounds { x: 2.0, y: 1.0, width: 10.0, height: 2.0 } }
+    ]
+    let page = PdfPageInput {
+        jpeg: jpeg
+        pixel_width: 8u32
+        pixel_height: 16u32
+        dpi: 72u32
+        rotation: 270u32
+        words: words
+    }
+    let meta = PdfMetadata { title: "rot", creator: "Scan Studio", creation_date: "" }
+    let (pdf_bytes, count) = build_pdf_bytes(meta, [page], true)?
+    assert count == 1u64
+    // MediaBox must be landscape [0 0 16 8], and OCR text must follow Q\nq\nBT directly (no rotation cm before BT).
+    assert bytes_contains_ascii(pdf_bytes.view_of(), "/MediaBox [0 0 16 8]")
+    assert bytes_contains_ascii(pdf_bytes.view_of(), "Q\nq\nBT 3 Tr")
+}
+
+test "pdf export snaps mixed-DPI A4 scans to exact ISO A4 while leaving entire-glass unsnapped" {
+    let px: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
+    let img = image.Image { w: 1u32, h: 1u32, pixels: px }
+    let jpeg = image.jpeg_encode_420(img, 80u32)?
+    let p_300 = PdfPageInput {
+        jpeg: jpeg.clone()
+        pixel_width: 2480u32
+        pixel_height: 3508u32
+        dpi: 300u32
+        rotation: 270u32
+        words: []
+    }
+    let p_100 = PdfPageInput {
+        jpeg: jpeg.clone()
+        pixel_width: 826u32
+        pixel_height: 1169u32
+        dpi: 100u32
+        rotation: 270u32
+        words: []
+    }
+    let p_glass = PdfPageInput {
+        jpeg: jpeg
+        pixel_width: 2550u32
+        pixel_height: 3508u32
+        dpi: 300u32
+        rotation: 0u32
+        words: []
+    }
+    let meta = PdfMetadata { title: "a4", creator: "Scan Studio", creation_date: "" }
+    let (pdf_a4, _) = build_pdf_bytes(meta, [p_300, p_100], false)?
+    assert bytes_contains_ascii(pdf_a4.view_of(), "/MediaBox [0 0 841.89 595.28]")
+    assert !bytes_contains_ascii(pdf_a4.view_of(), "841.68")
+    assert !bytes_contains_ascii(pdf_a4.view_of(), "594.72")
+
+    let (pdf_glass, _) = build_pdf_bytes(meta, [p_glass], false)?
+    assert bytes_contains_ascii(pdf_glass.view_of(), "/MediaBox [0 0 612 841.92]")
+}
+
+test "linear_scan_progress_ratio runs linearly from 1% to 99%" {
+    let p0 = linear_scan_progress_ratio(0.0, 17.5)
+    let p25 = linear_scan_progress_ratio(4.375, 17.5)
+    let p50 = linear_scan_progress_ratio(8.75, 17.5)
+    let p75 = linear_scan_progress_ratio(13.125, 17.5)
+    let p100 = linear_scan_progress_ratio(17.5, 17.5)
+    let p120 = linear_scan_progress_ratio(21.0, 17.5)
+    assert (p0 - 0.01).abs() < 0.0001
+    assert (p25 - 0.255).abs() < 0.0001
+    assert (p50 - 0.50).abs() < 0.0001
+    assert (p75 - 0.745).abs() < 0.0001
+    assert (p100 - 0.99).abs() < 0.0001
+    assert (p120 - 0.99).abs() < 0.0001
+}

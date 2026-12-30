@@ -65,6 +65,11 @@ pub fn apply_adjustments_rgba(src: image.Image, adj: ImageAdjustments) -> image.
     image.Image { w: src.w, h: src.h, pixels: out }
 }
 
+/// Returns display `(width, height)` after a 0/90/180/270-degree clockwise rotation.
+pub fn rotated_dims(w: u32, h: u32, rotation: u32) -> (u32, u32) {
+    if rotation == 90u32 || rotation == 270u32 { (h, w) } else { (w, h) }
+}
+
 /// Rotates an owned RGBA8 image clockwise by 0, 90, 180, or 270 degrees (zero-copy when 0).
 pub fn rotate_rgba_owned(move src: image.Image, degrees: u32) -> image.Image {
     if degrees == 0u32 || src.w == 0u32 || src.h == 0u32 { return src }
