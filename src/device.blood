@@ -193,7 +193,8 @@ pub struct WindowGeometry {
 pub fn load_window_geometry(profile_dir: str) -> WindowGeometry needs { std.sys.Fs } {
     let path = std.path.join(profile_dir, "window.json")
     if !(std.sys.Fs.exists(path) ?? false) { return WindowGeometry {} }
-    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return WindowGeometry {} }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return WindowGeometry {} }
     if (try std.json.decode<WindowGeometry>(raw)) is .Ok(g) {
         if g.width >= 640i32 && g.width <= 7680i32 && g.height >= 480i32 && g.height <= 4320i32 {
             return g

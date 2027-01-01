@@ -41,7 +41,7 @@ pub fn app_commit_hash() -> str needs { WinPlatform } {
     let n = WinPlatform.git_hash(mut out.items.slice_mut(0u64, 64u64))
     if n <= 0i64 { return "dev" }
     let slice = out.slice(0u64, n.to_u64())
-    try { std.text.from_utf8(slice)? } catch { _ => "dev" }
+    std.text.from_utf8(slice) ?? "dev"
 }
 
 pub fn current_exe_path() -> str needs { WinPlatform } {
@@ -49,7 +49,7 @@ pub fn current_exe_path() -> str needs { WinPlatform } {
     let n = WinPlatform.exe_path(mut out.items.slice_mut(0u64, 4096u64))
     if n <= 0i64 { return "ScanStudio.exe" }
     let slice = out.slice(0u64, n.to_u64())
-    try { std.text.from_utf8(slice)? } catch { _ => "ScanStudio.exe" }
+    std.text.from_utf8(slice) ?? "ScanStudio.exe"
 }
 
 pub fn confirm_dialog(title: str, msg: str) -> bool needs { WinPlatform } {
@@ -76,7 +76,7 @@ priv fn pad4(v: i32) -> str {
 
 pub fn default_timestamp_pdf_name() -> str needs { std.sys.Clock } {
     let wall = std.sys.Clock.wall()
-    let dt = try { std.time.local(wall)? } catch { _ => std.time.utc(wall) }
+    let dt = std.time.local(wall) ?? std.time.utc(wall)
     let y = pad4(dt.date.year)
     let mo = pad2(dt.date.month.to_u64())
     let d = pad2(dt.date.day.to_u64())

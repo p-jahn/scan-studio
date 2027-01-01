@@ -123,7 +123,7 @@ priv fn escape_pdf_literal(s: str) -> str {
             out.push_byte('?')
         }
     }
-    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    out.to_str() ?? ""
 }
 
 /// Exact Adobe AFM glyph widths (in 1/1000 em) for standard PDF Type1 /Helvetica (ASCII 32..126).
@@ -363,16 +363,22 @@ priv fn pad10(n: u64) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "0000000000" }
 }
 
-pub fn save_pdf_file(path: str, meta: PdfMetadata, pages: [PdfPageInput], include_ocr: bool, overwrite: bool) -> u64 needs { std.sys.Fs } fails { PdfExportError } {
+@derive(Copy, Eq, Show)
+pub struct PdfExportOptions {
+    pub include_ocr: bool = true
+    pub overwrite: bool = false
+}
+
+pub fn save_pdf_file(path: str, meta: PdfMetadata, pages: [PdfPageInput], options: PdfExportOptions = PdfExportOptions {}) -> u64 needs { std.sys.Fs } fails { PdfExportError } {
     if (try std.path.parent(path)) is .Ok(dir) {
         if !dir.is_empty() {
             let _ = try std.sys.Fs.make_dir_all(dir)
         }
     }
-    let (bytes, word_count) = build_pdf_bytes(meta, pages, include_ocr)?
-    try { atomic_write_bytes(path, bytes, overwrite)? } catch {
+    let (bytes, word_count) = build_pdf_bytes(meta, pages, options.include_ocr)?
+    try { atomic_write_bytes(path, bytes, options.overwrite)? } catch {
         std.sys.IoError { kind, .. } => {
-            if !overwrite && (kind is .Exists) {
+            if !options.overwrite && (kind is .Exists) {
                 fail PdfExportError { message: "file_exists: The target already exists." }
             }
             fail PdfExportError { message: "Failed to write PDF file: ${path}" }

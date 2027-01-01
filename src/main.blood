@@ -251,7 +251,7 @@ priv fn run_cli_proof_screenshots(args: [str]) -> u8 needs { std.sys.Host, WinPl
                 let _ = update_ocr_hover(mut ui_state, lx, ly, cached_rect.x, cached_rect.y, cached_rect.w, cached_rect.h)
                 r.invalidate(.Main)
             } else {
-                let manifest_txt = try { hover_manifest.to_str()? } catch { _ => "" }
+                let manifest_txt = hover_manifest.to_str() ?? ""
                 let _ = try atomic_write_text(std.path.join(out_dir, "hover-manifest.txt"), manifest_txt, true)
                 // Capture clean no-hover hero shot as 01-scan-paddle-ocr.png too
                 ui_state.hovered_ocr_idx = .None
@@ -531,7 +531,7 @@ priv fn run_cli_scan_test(out_pdf: str) -> u8 needs { std.sys.Host, WinPlatform,
         }
     }
     let _ = try std.sys.Stdio.write_out("OCR recognized ${ocr_words} word(s). Exporting PDF to ${out_pdf}...\n")
-    match try session_export_pdf(shared, out_pdf, ocr_words > 0u64, true, cancel) {
+    match try session_export_pdf(shared, out_pdf, PdfExportOptions { include_ocr: ocr_words > 0u64, overwrite: true }, cancel) {
         .Ok((pages, words)) => {
             let _ = try std.sys.Stdio.write_out("SUCCESS: Saved ${pages} page(s), ${words} OCR word(s) to ${out_pdf}\n")
             0u8
@@ -551,7 +551,7 @@ priv fn bg_worker_loop(
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls, WinPlatform } {
     provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
         loop {
-            let cmd = try { cmd_ch.recv()? } catch { _ => break }
+            let .Ok(cmd) = try cmd_ch.recv() else { break }
             match cmd {
                 .Shutdown => break
                 .Probe => {
@@ -627,7 +627,7 @@ priv fn bg_worker_loop(
                     }
                 }
                 .ExportPdf { path, include_ocr } => {
-                    let _ = try session_export_pdf(shared, path, include_ocr, true, cancel)
+                    let _ = try session_export_pdf(shared, path, PdfExportOptions { include_ocr: include_ocr, overwrite: true }, cancel)
                     let _ = ev_sink.try_send(.StatusUpdated)
                     let _ = WinPlatform.wake_window()
                 }
@@ -926,6 +926,9 @@ priv fn run_gui(start_hidden: bool, fixture_path: Option<str>) -> u8 needs { std
                     }
                 }
                 route_done = true
+            }
+            if n_ev > 0u64 && sh.is_open() {
+                let _ = sh.set_cursor(scene.cursor())
             }
 
             // Tray poll, external MCP epoch sync, worker events, and progress tick

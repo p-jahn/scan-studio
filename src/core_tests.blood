@@ -139,9 +139,10 @@ test "document add, remove, restore, reorder, and save lifecycle" {
 }
 
 test "expected_scan_seconds returns timing for DeskJet 2700" {
-    let t1 = expected_scan_seconds("DeskJet 2700 All-in-One Printer series", 2550u32, 3508u32, 75u32, "RGB24", true, true)
+    let preview_settings = ScanSettings { dpi: 75u32, color_mode: "RGB24", a4: true, preview: true }
+    let t1 = expected_scan_seconds("DeskJet 2700 All-in-One Printer series", 2550u32, 3508u32, preview_settings)
     assert t1 is .Some(_)
-    let t2 = expected_scan_seconds("Other Scanner", 2550u32, 3508u32, 75u32, "RGB24", true, true)
+    let t2 = expected_scan_seconds("Other Scanner", 2550u32, 3508u32, preview_settings)
     assert t2 is .None
 }
 
@@ -405,7 +406,7 @@ test "normalize_address rejects invalid ports, backslashes, whitespace and scan 
         version: "2.63<evil>&\"'"
         uuid: .None
     }
-    let xml_out = build_scan_settings_xml(caps, ScanSettings {})
+    let xml_out = build_scan_settings_xml(caps, ScanSettings {})?
     assert !xml_out.contains("<evil>")
     assert xml_out.contains("&lt;evil&gt;")
     assert xml_out.contains("&amp;")
@@ -729,12 +730,12 @@ test "detect_orientation_windows accurately recovers all 4 orientations in paral
 priv fn read_http_head_str(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let buf = std.bytes.Bytes.new()
     for _ in 0..8u64 {
-        let n = try { std.sys.Net.recv(fd, mut buf)? } catch { _ => break }
+        let .Ok(n) = try std.sys.Net.recv(fd, mut buf) else { break }
         if n == 0u64 { break }
-        let s = try { buf.to_str()? } catch { _ => "" }
+        let s = buf.to_str() ?? ""
         if s.contains("\r\n\r\n") { return s }
     }
-    try { buf.to_str()? } catch { _ => "" }
+    buf.to_str() ?? ""
 }
 
 test "scan_page_jpeg cancels stalled NextDocument immediately and sends eSCL DELETE over TCP" {
@@ -890,4 +891,54 @@ test "i18n formats German and English status messages" {
     assert msg_pages_saved(.De, 2u64, "C:\\a.pdf") == "2 Seiten gespeichert: C:\\a.pdf"
     assert msg_mcp_failed(.De, "err").starts_with("MCP konnte nicht gestartet werden:")
     assert msg_mcp_bind_failed(.En, 52743u16).contains("127.0.0.1:52743")
+}
+
+test "xml.Writer scan settings validates XML 1.0 and ui.View.cursor resolves Pointer on accent controls" {
+    let caps = ScannerCapabilities {
+        model: "DeskJet 2700"
+        resolutions: [300u32]
+        color_modes: ["RGB24"]
+        max_width: 2550u32
+        max_height: 3508u32
+        version: "2.63"
+        uuid: .None
+    }
+    let xml_ok = build_scan_settings_xml(caps, ScanSettings { dpi: 300u32, color_mode: "RGB24", a4: true, preview: false })?
+    assert xml_ok.starts_with("<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\"")
+    assert xml_ok.contains("<pwg:Width>2480</pwg:Width>")
+    assert xml_ok.contains("<scan:XResolution>300</scan:XResolution>")
+    assert xml_ok.ends_with("</scan:ScanSettings>")
+
+    let bad_caps = ScannerCapabilities {
+        model: "Bad"
+        resolutions: [300u32]
+        color_modes: ["RGB24"]
+        max_width: 2550u32
+        max_height: 3508u32
+        version: "2.63\u{0001}"
+        uuid: .None
+    }
+    assert (try build_scan_settings_xml(bad_caps, ScanSettings {})).is_err()
+
+    let ui_state = UiState {
+        lang: .En
+        dark: true
+        connected: true
+        has_device: true
+        win_w: 1160.0
+        win_h: 780.0
+        mcp_settings: LocalMcpSettings {}
+    }
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.new<UiMsg>(1160.0, 780.0)
+    let _ = scene.step_outline_with(ui_state, mut sh, ui.OutlineText {}, { s, mut v => draw_app(.Main, s, mut v) })
+    let scan_btn_key = ui.key("window_stack").child("root").child("scan_tab").child("scan_cols").child("left_panel").child("left_scroll").child("scan_btn")
+    let .Some(btn_rect) = scene.rect_of(scan_btn_key) else { assert false; return }
+    scene.input_with(
+        mut ui_state,
+        ui.Input.Move { x: btn_rect.x + btn_rect.w * 0.5, y: btn_rect.y + btn_rect.h * 0.5 },
+        { s, mut v => draw_app(.Main, s, mut v) },
+        { mut _s, move _msg, move cmds => move cmds },
+    )
+    assert scene.cursor() is .Pointer
 }

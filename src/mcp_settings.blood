@@ -69,7 +69,7 @@ pub fn format_mcp_client_config(s: LocalMcpSettings, exe_path: str, stdio: bool)
     if stdio {
         let b = std.bytes.Bytes.new()
         std.json.push_str_with(mut b, exe_path, std.json.PutStrOptions {})
-        let cmd_json = try { b.to_str()? } catch { _ => "\"\"" }
+        let cmd_json = b.to_str() ?? "\"\""
         "{\n  \"mcpServers\": {\n    \"scan-studio\": {\n      \"command\": ${cmd_json},\n      \"args\": [\"--mcp-stdio\"]\n    }\n  }\n}"
     } else {
         "{\n  \"mcpServers\": {\n    \"scan-studio\": {\n      \"url\": \"http://127.0.0.1:${s.port}/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer ${s.bearer_token}\"\n      }\n    }\n  }\n}"

@@ -3,7 +3,7 @@ namespace scan_studio
 priv fn json_escape(s: str) -> str {
     let out = std.bytes.Bytes.new()
     std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
-    try { out.to_str()? } catch { _ => "\"\"" }
+    out.to_str() ?? "\"\""
 }
 
 priv fn is_reserved_win32_device(stem: str) -> bool {
@@ -266,23 +266,23 @@ priv fn mcp_tools_list_json() -> str {
     push_tool_schema<McpOcrSearchArgs>(mut b, "ocr_search", "Search available active-page OCR text.", false)
     push_tool_schema<McpPdfExportArgs>(mut b, "pdf_export", "Export active pages to a PDF file.", false)
     b.push_str("]}")
-    try { b.to_str()? } catch { _ => "{\"tools\":[]}" }
+    b.to_str() ?? "{\"tools\":[]}"
 }
 
 priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
-    try { c.opt_str(key)? } catch { _ => .None }
+    c.opt_str(key) ?? .None
 }
 
 priv fn cursor_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
-    try { c.opt_bool(key)? } catch { _ => .None }
+    c.opt_bool(key) ?? .None
 }
 
 priv fn cursor_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
-    try { c.opt_i64(key)? } catch { _ => .None }
+    c.opt_i64(key) ?? .None
 }
 
 priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
-    try { c.opt_u64(key)? } catch { _ => .None }
+    c.opt_u64(key) ?? .None
 }
 
 /// Parses an optional JSON string array field, distinguishing omitted/null from invalid non-array or non-string values.
@@ -303,7 +303,7 @@ priv fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Result<Option<Vec<
     let items: Vec<str> = []
     let idx: u64 = 0u64
     loop {
-        let el = try { arr.index(idx)? } catch { _ => break }
+        let .Ok(el) = try arr.index(idx) else { break }
         let s = match try el.as_str() {
             .Ok(v) => v
             .Err(_) => return .Err("invalid_arguments: ${key} elements must be strings.")
@@ -333,10 +333,10 @@ priv fn extract_rpc_id(raw_bytes: [u8]) -> str {
 
 priv fn classify_blocking_tool(raw_bytes: [u8]) -> Option<Option<str>> {
     let c = std.json.Cursor.new(raw_bytes)
-    let method = try { c.field("method")?.as_str()? } catch { _ => return .None }
+    let .Ok(method) = try { c.field("method")?.as_str()? } else { return .None }
     if method != "tools/call" { return .None }
-    let params = try { c.field("params")? } catch { _ => return .None }
-    let name = try { params.field("name")?.as_str()? } catch { _ => return .None }
+    let .Ok(params) = try c.field("params") else { return .None }
+    let .Ok(name) = try { params.field("name")?.as_str()? } else { return .None }
     let is_blocking = if name == "scan_start" || name == "ocr_run" || name == "pdf_export" || name == "page_auto_rotate" {
         true
     } else if name == "device_get_status" {
@@ -408,7 +408,7 @@ priv fn to_ascii_lower_str(s: str) -> str {
     for i in 0..s.len() {
         out.push_byte(std.text.ascii_lower(s.byte(i)))
     }
-    try { out.to_str()? } catch { _ => s.clone() }
+    out.to_str() ?? s.clone()
 }
 
 /// Handles one MCP JSON-RPC 2.0 request against the shared `SessionState`.
@@ -419,8 +419,8 @@ pub fn handle_mcp_json_rpc(
 ) -> Option<str> needs { http.Client, WinPlatform, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let cur = std.json.Cursor.new(body)
     let id_raw = extract_rpc_id(body)
-    let method = try { cur.field("method")?.as_str()? } catch {
-        _ => return .Some(rpc_err(id_raw, -32600i64, "Invalid JSON-RPC request."))
+    let .Ok(method) = try { cur.field("method")?.as_str()? } else {
+        return .Some(rpc_err(id_raw, -32600i64, "Invalid JSON-RPC request."))
     }
 
     if method == "notifications/initialized" {
@@ -440,7 +440,10 @@ pub fn handle_mcp_json_rpc(
         return .None
     }
     if method == "initialize" {
-        let req_ver = try { cur.field("params")?.field("protocolVersion")?.as_str()? } catch { _ => "" }
+        let req_ver = match try { cur.field("params")?.field("protocolVersion")?.as_str()? } {
+            .Ok(v) => v
+            .Err(_) => ""
+        }
         let neg_ver = if req_ver == "2025-06-18" || req_ver == "2025-03-26" { req_ver } else { "2025-11-25" }
         let res = "{\"protocolVersion\":${json_escape(neg_ver)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ScanStudio\",\"version\":\"0.2.0\"}}"
         return .Some(rpc_ok(id_raw, res))
@@ -455,13 +458,13 @@ pub fn handle_mcp_json_rpc(
         return .Some(rpc_err(id_raw, -32601i64, "Method not found: ${method}"))
     }
 
-    let params = try { cur.field("params")? } catch {
-        _ => return .Some(rpc_err(id_raw, -32602i64, "Missing params."))
+    let .Ok(params) = try cur.field("params") else {
+        return .Some(rpc_err(id_raw, -32602i64, "Missing params."))
     }
-    let name = try { params.field("name")?.as_str()? } catch {
-        _ => return .Some(rpc_err(id_raw, -32602i64, "Missing tool name."))
+    let .Ok(name) = try { params.field("name")?.as_str()? } else {
+        return .Some(rpc_err(id_raw, -32602i64, "Missing tool name."))
     }
-    let args = try { params.field("arguments")? } catch { _ => params }
+    let args = params.field("arguments") ?? params
 
     let tool_res = dispatch_mcp_tool(shared, cancel, name, args)
     .Some(rpc_ok(id_raw, tool_res))
@@ -793,7 +796,7 @@ priv fn dispatch_mcp_tool(
                 .Some((rotate_rgba(base_img, p.rotation), s.doc.revision, p.rotation))
             })
             let .Some((img, rev, rot)) = img_res else { return tool_error("page_not_found") }
-            let jpeg = try { image.jpeg_encode_420(img, 85u32)? } catch { _ => return tool_error("Failed to encode preview JPEG.") }
+            let .Ok(jpeg) = try image.jpeg_encode_420(img, 85u32) else { return tool_error("Failed to encode preview JPEG.") }
             let b64 = std.enc.base64_str(jpeg.view_of(), .Standard)
             let meta = "{\"documentId\":${json_escape(doc_id)},\"pageId\":${json_escape(page_id)},\"revision\":${rev},\"width\":${img.w},\"height\":${img.h},\"rotation\":${rot}}"
             "{\"isError\":false,\"structuredContent\":${meta},\"content\":[{\"type\":\"text\",\"text\":${json_escape(meta)}},{\"type\":\"image\",\"data\":\"${b64}\",\"mimeType\":\"image/jpeg\"}]}"
@@ -991,7 +994,7 @@ priv fn dispatch_mcp_tool(
             if !overwrite && (std.sys.Fs.exists(target) ?? false) {
                 return tool_error("file_exists: Target PDF already exists; set overwrite=true to replace.")
             }
-            let exp_res = try session_export_pdf(shared, target, include_ocr, overwrite, cancel)
+            let exp_res = try session_export_pdf(shared, target, PdfExportOptions { include_ocr: include_ocr, overwrite: overwrite }, cancel)
             let _ = WinPlatform.wake_window()
             match exp_res {
                 .Ok((pages, words)) => {
@@ -1017,7 +1020,7 @@ pub fn mcp_stdio_is_empty_ok_status(status: u16) -> bool {
 }
 
 priv fn process_stdio_line(url: str, bearer_token: str, mut line_buf: std.bytes.Bytes) needs { std.sys.Stdio, http.Client } {
-    let raw_line = try { line_buf.to_str()? } catch { _ => "" }
+    let raw_line = line_buf.to_str() ?? ""
     line_buf.clear()
     let trimmed = raw_line.trim()
     if trimmed.is_empty() { return }
@@ -1055,7 +1058,7 @@ priv fn process_stdio_line(url: str, bearer_token: str, mut line_buf: std.bytes.
             if !resp.body.is_empty() {
                 let ct = resp.header("Content-Type") ?? ""
                 if ct.contains("text/event-stream") {
-                    let body_str = try { resp.body.to_str()? } catch { _ => "" }
+                    let body_str = resp.body.to_str() ?? ""
                     for line in body_str.lines() {
                         let tline = line.trim()
                         if tline.starts_with("data:") {
@@ -1102,7 +1105,7 @@ pub fn run_mcp_stdio_bridge(profile_dir: str) -> u8 needs { std.sys.Fs, std.sys.
     let dropping_line = false
     loop {
         buf.clear()
-        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => break }
+        let .Ok(n) = try std.sys.Stdio.read_in(mut buf) else { break }
         if n == 0u64 { break }
         let chunk = buf.view_of()
         let pos: u64 = 0u64
@@ -1382,9 +1385,17 @@ priv fn run_mcp_http_once(
         let active_job_conn = std.sync.Shared.new_mutex<Option<http.ConnId>>(.None)
 
         provide { McpStreamApp(shared, cancel, port, bearer_token, job_sink, active_streams, active_job_conn) } {
-            try {
-                let router = http.compile_stream_app()?
-                let listener = http.listen_on(http.LOOPBACK, port)?
+            match try http.compile_stream_app() {
+                .Err(_) => {
+                    std.sync.Shared.with_mutex(ctrl, { mut c =>
+                        c.running = false
+                        c.last_error = .Some(msg_mcp_bind_failed(lang, port))
+                        c.status_epoch += 1u64
+                    })
+                    let _ = WinPlatform.wake_window()
+                }
+                .Ok(router) => try {
+                    let listener = http.listen_on(http.LOOPBACK, port)?
                 defer { std.sys.Net.close(move listener) ?? () }
                 std.sys.Net.set_nonblocking(listener, true)?
                 let lraw: i32 = listener.borrow().raw_fd()
@@ -1394,7 +1405,7 @@ priv fn run_mcp_http_once(
                     linger_max_bytes: 65_536u64
                 }
                 let r = http.Reactor.open(cfg, lraw, 32u64)?
-                let t = http.SocketTransport { listener: lraw }
+                let t = http.SocketTransport { listener: listener.borrow() }
                 defer r.close_sockets(t)
                 let main_waker = r.waker()?
                 defer main_waker.release()
@@ -1441,7 +1452,7 @@ priv fn run_mcp_http_once(
                         defer worker_waker.release()
                         provide { http.DnsLookup, http.ClientFetch(local_http_config()) } {
                             loop {
-                                let req = try { job_ch.recv()? } catch { _ => break }
+                                let .Ok(req) = try job_ch.recv() else { break }
                                 std.sync.Shared.with_mutex(job_c_w, { mut cur => cur = .Some(req.conn_id) })
                                 let res = handle_mcp_json_rpc(sh_w, ca_w, req.body.view_of()) ?? "{}"
                                 std.sync.Shared.with_mutex(job_c_w, { mut cur => cur = .None })
@@ -1522,15 +1533,16 @@ priv fn run_mcp_http_once(
                         }
                     }
                 }
-            } catch {
-                _ => {
-                    if !bound_ok {
-                        std.sync.Shared.with_mutex(ctrl, { mut c =>
-                            c.running = false
-                            c.last_error = .Some(msg_mcp_bind_failed(lang, port))
-                            c.status_epoch += 1u64
-                        })
-                        let _ = WinPlatform.wake_window()
+                } catch {
+                    std.sys.IoError { .. } => {
+                        if !bound_ok {
+                            std.sync.Shared.with_mutex(ctrl, { mut c =>
+                                c.running = false
+                                c.last_error = .Some(msg_mcp_bind_failed(lang, port))
+                                c.status_epoch += 1u64
+                            })
+                            let _ = WinPlatform.wake_window()
+                        }
                     }
                 }
             }

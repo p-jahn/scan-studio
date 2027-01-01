@@ -211,7 +211,7 @@ pub fn session_run_scan(
         if s.busy { return .Err(ScanError { message: "busy: Finish or cancel the current operation first." }) }
         let .Some(dev) = s.device else { return .Err(ScanError { message: "device_offline: No configured device is online." }) }
         let .Some(caps) = s.capabilities else { return .Err(ScanError { message: "device_offline: No configured device is online." }) }
-        let exp = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings.dpi, settings.color_mode, settings.a4, settings.preview)
+        let exp = expected_scan_seconds(caps.model, caps.max_width, caps.max_height, settings)
         let msg = if settings.preview { t(s.lang, "ScanningPreview") } else { msg_scanning_dpi(s.lang, settings.dpi) }
         session_begin_busy(mut s, "scan", msg, now_ms, exp)
         .Ok((dev.address.clone(), caps.clone(), s.default_ocr_backend, s.default_ocr_language.clone()))
@@ -387,12 +387,11 @@ priv struct ExportPageWork {
     pub words: Vec<RecognizedWord>
 }
 
-/// Exports active pages to a PDF file, running missing OCR first when `include_ocr` is true.
+/// Exports active pages to a PDF file, running missing OCR first when `options.include_ocr` is true.
 pub fn session_export_pdf(
     shared: std.sync.Shared<std.sync.Mutex<SessionState>>,
     path: str,
-    include_ocr: bool,
-    overwrite: bool,
+    options: PdfExportOptions,
     cancel: std.sync.Shared<std.sync.Mutex<bool>>,
 ) -> (u64, u64) needs { WinPlatform, std.sys.Fs, std.sys.Clock } fails { PdfExportError } {
     let now_ms = monotonic_ms()
@@ -407,7 +406,7 @@ pub fn session_export_pdf(
     std.sync.Shared.with_mutex(cancel, { mut f => f = false })
     let _ = WinPlatform.wake_window()
 
-    if include_ocr {
+    if options.include_ocr {
         for i in 0..active_ids.len() {
             if is_canceled(cancel) {
                 cancel_export_state(shared)
@@ -439,7 +438,7 @@ pub fn session_export_pdf(
         let list: Vec<ExportPageWork> = []
         for p in s.doc.pages {
             if p.removed { continue }
-            let words: Vec<RecognizedWord> = if include_ocr && p.ocr is .Some(o) {
+            let words: Vec<RecognizedWord> = if options.include_ocr && p.ocr is .Some(o) {
                 o.words.clone()
             } else {
                 []
@@ -498,7 +497,7 @@ pub fn session_export_pdf(
 
     let page_count = inputs.len()
     let meta = build_pdf_metadata()
-    let save_res = try save_pdf_file(path, meta, inputs.view_of(), include_ocr, overwrite)
+    let save_res = try save_pdf_file(path, meta, inputs.view_of(), options)
     match save_res {
         .Ok(words) => {
             std.sync.Shared.with_mutex(shared, { mut s =>

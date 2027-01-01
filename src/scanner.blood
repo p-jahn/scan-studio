@@ -94,7 +94,7 @@ priv fn parse_u32_opt(s: str) -> Option<u32> {
 }
 
 priv fn slice_str(b: [u8]) -> str {
-    try { std.text.from_utf8_slice(b)? } catch { _ => "" }
+    std.text.from_utf8_slice(b) ?? ""
 }
 
 /// Parses eSCL `ScannerCapabilities` XML.
@@ -145,7 +145,7 @@ pub fn parse_capabilities_xml(raw_xml: str) -> ScannerCapabilities fails { ScanE
                     }
                     .EndTag => {
                         let local = slice_str(token.local(buf))
-                        let val_raw = try { cur_text.to_str()? } catch { std.Malformed { .. } => "" }
+                        let val_raw = cur_text.to_str() ?? ""
                         let val = xml.decode(val_raw).trim()
                         if local == "MakeAndModel" && model is .None && !val.is_empty() {
                             model = .Some(val)
@@ -224,7 +224,7 @@ priv fn extract_xml_values(raw_xml: str, tag_local: str) -> Vec<str> {
     let cur = std.bytes.Bytes.new()
     let active = false
     loop {
-        let step = try { sc.next()? } catch { _ => break }
+        let .Ok(step) = try sc.next() else { break }
         match step {
             .Token { token } => {
                 let buf = sc.buffer()
@@ -240,7 +240,7 @@ priv fn extract_xml_values(raw_xml: str, tag_local: str) -> Vec<str> {
                     }
                     .EndTag => {
                         if slice_str(token.local(buf)) == tag_local && active {
-                            let s = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+                            let s = cur.to_str() ?? ""
                             let dec = xml.decode(s).trim()
                             if !dec.is_empty() && !out.contains(dec) { out.push(dec) }
                             active = false
@@ -266,7 +266,7 @@ priv fn parse_ink_xml(raw_xml: str, lang: Lang) -> str {
     let pct = ""
     let items: Vec<str> = []
     loop {
-        let step = try { sc.next()? } catch { _ => break }
+        let .Ok(step) = try sc.next() else { break }
         match step {
             .Token { token } => {
                 let buf = sc.buffer()
@@ -286,7 +286,7 @@ priv fn parse_ink_xml(raw_xml: str, lang: Lang) -> str {
                     .EndTag => {
                         let local = slice_str(token.local(buf))
                         if in_info {
-                            let s = try { cur_text.to_str()? } catch { std.Malformed { .. } => "" }
+                            let s = cur_text.to_str() ?? ""
                             let dec = xml.decode(s).trim()
                             if local == "ConsumableLabelCode" { code = dec.clone() }
                             if local == "ConsumablePercentageLevelRemaining" { pct = dec.clone() }
@@ -315,7 +315,7 @@ priv fn strip_xml_tags(raw: str) -> str {
     sc.finish()
     let out = std.bytes.Bytes.new()
     loop {
-        let step = try { sc.next()? } catch { _ => break }
+        let .Ok(step) = try sc.next() else { break }
         match step {
             .Token { token } => {
                 if token.kind is .Text {
@@ -325,7 +325,7 @@ priv fn strip_xml_tags(raw: str) -> str {
             .NeedMore | .Eof => break
         }
     }
-    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    let s = out.to_str() ?? ""
     xml.decode(s).trim()
 }
 
@@ -364,34 +364,49 @@ pub fn get_device_status(address: str, lang: Lang, timeout_ms: u64) -> DeviceSta
     DeviceStatus { printer: printer_state, scanner: scanner_state, ink: ink, calibration: calibration }
 }
 
-priv fn xml_escape_text(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '&' {
-            out.push_str("&amp;")
-        } else if b == '<' {
-            out.push_str("&lt;")
-        } else if b == '>' {
-            out.push_str("&gt;")
-        } else if b == '"' {
-            out.push_str("&quot;")
-        } else if b == '\'' {
-            out.push_str("&apos;")
-        } else {
-            out.push_byte(b)
-        }
-    }
-    try { out.to_str()? } catch { _ => "" }
-}
-
-pub fn build_scan_settings_xml(caps: ScannerCapabilities, settings: ScanSettings) -> str {
+priv fn write_scan_settings_xml(caps: ScannerCapabilities, settings: ScanSettings) -> str fails { xml.Writer.Error } {
     let w = if settings.a4 { std.num.min<u32>(2480u32, caps.max_width) } else { caps.max_width }
     let h = if settings.a4 { std.num.min<u32>(3508u32, caps.max_height) } else { caps.max_height }
     let intent = if settings.preview { "Preview" } else { "Document" }
-    let ver_esc = xml_escape_text(caps.version)
-    let mode_esc = xml_escape_text(settings.color_mode)
-    "<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\"><pwg:Version>${ver_esc}</pwg:Version><scan:Intent>${intent}</scan:Intent><pwg:ScanRegions><pwg:ScanRegion><pwg:Height>${h}</pwg:Height><pwg:Width>${w}</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>Platen</pwg:InputSource><scan:ColorMode>${mode_esc}</scan:ColorMode><scan:XResolution>${settings.dpi}</scan:XResolution><scan:YResolution>${settings.dpi}</scan:YResolution><scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt></scan:ScanSettings>"
+    let xw = xml.Writer.with_capacity(512u64)
+    xw.element("scan:ScanSettings") { mut xw =>
+        xw.attr("xmlns:scan", "http://schemas.hp.com/imaging/escl/2011/05/03")?
+        xw.attr("xmlns:pwg", "http://www.pwg.org/schemas/2010/12/sm")?
+        xw.text_element("pwg:Version", caps.version)?
+        xw.text_element("scan:Intent", intent)?
+        xw.element("pwg:ScanRegions") { mut xw =>
+            xw.element("pwg:ScanRegion") { mut xw =>
+                xw.text_element("pwg:Height", "${h}")?
+                xw.text_element("pwg:Width", "${w}")?
+                xw.text_element("pwg:XOffset", "0")?
+                xw.text_element("pwg:YOffset", "0")?
+            }?
+        }?
+        xw.text_element("pwg:InputSource", "Platen")?
+        xw.text_element("scan:ColorMode", settings.color_mode)?
+        xw.text_element("scan:XResolution", "${settings.dpi}")?
+        xw.text_element("scan:YResolution", "${settings.dpi}")?
+        xw.text_element("scan:DocumentFormatExt", "image/jpeg")?
+    }?
+    xml.Writer.finish(move xw)?
+}
+
+pub fn build_scan_settings_xml(caps: ScannerCapabilities, settings: ScanSettings) -> str fails { ScanError } {
+    try { write_scan_settings_xml(caps, settings)? } catch {
+        xml.Writer.Error.InvalidName
+        | xml.Writer.Error.InvalidChar
+        | xml.Writer.Error.DuplicateAttr
+        | xml.Writer.Error.InvalidComment
+        | xml.Writer.Error.InvalidCdata
+        | xml.Writer.Error.InvalidPi
+        | xml.Writer.Error.NoOpenElement
+        | xml.Writer.Error.UnclosedElement { .. }
+        | xml.Writer.Error.MissingRoot
+        | xml.Writer.Error.MultipleRoots
+        | xml.Writer.Error.UnexpectedState
+        | xml.Writer.Error.DepthExceeded { .. }
+        | xml.Writer.Error.TooLarge { .. } => fail ScanError { message: "Failed to build eSCL scan settings XML." }
+    }
 }
 
 priv fn strip_default_port(url: str) -> str {
@@ -606,7 +621,7 @@ pub fn scan_page_jpeg(
         fail ScanError { message: "This resolution or color mode is not supported by the scanner." }
     }
     let base = try { normalize_address(address)? } catch { AddressError { message } => fail ScanError { message: message } }
-    let body_xml = build_scan_settings_xml(caps, settings)
+    let body_xml = build_scan_settings_xml(caps, settings)?
     let jobs_url = join_url(base, "eSCL/ScanJobs")
 
     let job_url = ""

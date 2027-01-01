@@ -246,4 +246,7 @@ pub fn step_and_present_with_aspect_fit(
     } else if sh.has_pending_submit() {
         let _ = sh.present(mut scene, .Idle, scene.wants_frame())
     }
+    if sh.is_open() {
+        let _ = sh.set_cursor(scene.cursor())
+    }
 }

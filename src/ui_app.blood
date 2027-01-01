@@ -532,7 +532,7 @@ priv fn draw_scan_tab(
                             for i in 0..end0 {
                                 let dpi = s.caps_resolutions[i]
                                 if i == s.selected_dpi_idx {
-                                    accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, true, true, !can_scan, .PickDpi(i))
+                                    accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, AccentButtonStyle { fill: true, small: true, disabled: !can_scan }, .PickDpi(i))
                                 } else {
                                     ui.kit.button(mut v, "dpi_${i}", "${dpi}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: !can_scan }, theme, .PickDpi(i))
                                 }
@@ -543,7 +543,7 @@ priv fn draw_scan_tab(
                                 for i in 3..s.caps_resolutions.len() {
                                     let dpi = s.caps_resolutions[i]
                                     if i == s.selected_dpi_idx {
-                                        accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, true, true, !can_scan, .PickDpi(i))
+                                        accent_button(mut v, "dpi_${i}", "${dpi}", accent, accent_fg, AccentButtonStyle { fill: true, small: true, disabled: !can_scan }, .PickDpi(i))
                                     } else {
                                         ui.kit.button(mut v, "dpi_${i}", "${dpi}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: !can_scan }, theme, .PickDpi(i))
                                     }
@@ -567,7 +567,7 @@ priv fn draw_scan_tab(
                         let ratio = s.progress_ratio ?? ((s.progress_pct ?? 1u32).to_f32() / 100.0)
                         cancel_progress_button(mut v, "scan_cancel_btn", t(s.lang, "Cancel"), ratio, left_inner_w, pal, accent, s.dark, .CancelOp)
                     } else {
-                        accent_button(mut v, "scan_btn", t(s.lang, "ScanPage"), accent, accent_fg, true, false, !can_scan, .StartScan)
+                        accent_button(mut v, "scan_btn", t(s.lang, "ScanPage"), accent, accent_fg, AccentButtonStyle { fill: true, disabled: !can_scan }, .StartScan)
                     }
 
                     ui.kit.divider_h(mut v, "corr_div", theme)
@@ -660,7 +660,7 @@ priv fn draw_scan_tab(
                             } else {
                                 if s.lang is .De { "PaddleOCR herunterladen" } else { "Download PaddleOCR" }
                             }
-                            accent_button(mut v, "pad_dl", dl_lbl, accent, accent_fg, true, true, s.paddle_downloading || s.busy, .DownloadPaddle)
+                            accent_button(mut v, "pad_dl", dl_lbl, accent, accent_fg, AccentButtonStyle { fill: true, small: true, disabled: s.paddle_downloading || s.busy }, .DownloadPaddle)
                         }
                     }
                     if s.cur_ocr_backend is .Windows || s.paddle_installed {
@@ -687,6 +687,7 @@ priv fn draw_scan_tab(
                         let row_lbl_st = v.style(ui.Style { color: .Some(if is_sel { accent_fg } else { pal.text }) })
                         let row_det_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if is_sel { accent_fg } else { pal.muted }) })
                         v.col_ix(i, ui.Box { style: row_st, gap: 2.0 }) { mut v =>
+                            v.cursor(.Pointer)
                             v.on_click(.SelectPage(i))
                             v.text("pl", pg.label, row_lbl_st)
                             v.text("pd", pg.detail, row_det_st)
@@ -718,7 +719,7 @@ priv fn draw_scan_tab(
                     let ratio = s.progress_ratio ?? ((s.progress_pct ?? 1u32).to_f32() / 100.0)
                     cancel_progress_button(mut v, "export_cancel_btn", t(s.lang, "Cancel"), ratio, right_inner_w, pal, accent, s.dark, .CancelOp)
                 } else {
-                    accent_button(mut v, "save_pdf", t(s.lang, "SavePdf"), accent, accent_fg, true, false, !(idle && !s.active_pages.is_empty()), .SavePdf)
+                    accent_button(mut v, "save_pdf", t(s.lang, "SavePdf"), accent, accent_fg, AccentButtonStyle { fill: true, disabled: !(idle && !s.active_pages.is_empty()) }, .SavePdf)
                 }
             }
         }
@@ -754,7 +755,7 @@ priv fn draw_diagnostics_tab(
             v.text("d_cal_v", s.cal_status, ui.StyleId.none())
             v.text("d_cap_l", t(s.lang, "Capabilities"), muted_st)
             v.text("d_cap_v", s.caps_summary, ui.StyleId.none())
-            accent_button(mut v, "refresh_st", t(s.lang, "RefreshStatus"), accent, accent_fg, false, false, !(!s.busy && s.connected), .RefreshStatus)
+            accent_button(mut v, "refresh_st", t(s.lang, "RefreshStatus"), accent, accent_fg, AccentButtonStyle { disabled: !(!s.busy && s.connected) }, .RefreshStatus)
             v.text("diag_ro", t(s.lang, "ReadOnlyDiagnostics"), muted_st)
         }
     }
@@ -783,7 +784,7 @@ priv fn draw_mcp_tab(
             v.row("mcp_tr_wrap", ui.Box { w: .Fill, max_w: 320.0 }) { mut v =>
                 accent_segments(mut v, "mcp_tr", tr_labels, s.mcp_transport_idx, pal) { i => .PickMcpTransport(i) }
             }
-            accent_button(mut v, "mcp_copy", t(s.lang, "McpCopy"), accent, accent_fg, false, false, !s.mcp_settings.enabled, .CopyMcpConfig)
+            accent_button(mut v, "mcp_copy", t(s.lang, "McpCopy"), accent, accent_fg, AccentButtonStyle { disabled: !s.mcp_settings.enabled }, .CopyMcpConfig)
         }
     }
 }
@@ -827,6 +828,7 @@ priv fn draw_device_picker_overlay(
                     let dn_st = v.style(ui.Style { color: .Some(if is_sel { accent_fg } else { pal.text }) })
                     let da_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if is_sel { accent_fg } else { pal.muted }) })
                     v.col_ix(i, ui.Box { style: row_st, gap: 2.0 }) { mut v =>
+                        v.cursor(.Pointer)
                         v.on_click(.SelectDiscovered(i))
                         v.text("dn", device_display_name(dev, s.lang), dn_st)
                         v.text("da", dev.address, da_st)
@@ -836,7 +838,7 @@ priv fn draw_device_picker_overlay(
             v.row("p_btns", ui.Box { gap: 8.0 }) { mut v =>
                 ui.kit.button(mut v, "p_search", t(s.lang, "SearchAgain"), ui.kit.ButtonStyle { kind: .Secondary, disabled: s.picker_searching }, theme, .SearchDevices)
                 v.space()
-                accent_button(mut v, "p_use", t(s.lang, "UseDevice"), accent, accent_fg, false, false, s.picker_sel is .None, .UseDiscovered)
+                accent_button(mut v, "p_use", t(s.lang, "UseDevice"), accent, accent_fg, AccentButtonStyle { disabled: s.picker_sel is .None }, .UseDiscovered)
             }
             ui.kit.divider_h(mut v, "p_div", theme)
             v.text("m_hdr", t(s.lang, "AdvancedAddress"), heading_st)

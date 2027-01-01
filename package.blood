@@ -28,12 +28,15 @@ Package {
         // WORKAROUND(anomalyco/blood#2591): `scan_studio_live_relayout_cb` is our custom
         // `ui.poll_live` callback for mid-drag aspect-fit preview resizing.
         symbols: ["scan_win_*", "scan_studio_live_relayout_cb"]
-        windows: Link {
-            c_sources: ["native/win_platform.c", "native/paddle_ocr.c"]
-            include_dirs: ["native"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
-            libs: ["user32", "advapi32", "comdlg32", "runtimeobject", "shell32"]
-        }
+        links: [
+            Link {
+                target: "windows"
+                c_sources: ["native/win_platform.c", "native/paddle_ocr.c"]
+                include_dirs: ["native"]
+                c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+                ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+                libs: ["user32", "advapi32", "comdlg32", "runtimeobject", "shell32"]
+            }
+        ]
     }
 }
